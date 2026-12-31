@@ -1,0 +1,26 @@
+name: Privacy checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check reachable history without printing matched data
+        shell: bash
+        run: |
+          target=HEAD
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then target="$GITHUB_REF"; fi
+          python3 -I -B eng/check_public_content.py --history "$target"
+      - name: Check privacy guard fixtures
+        run: python3 -I -B tests/privacy/test_public_content.py

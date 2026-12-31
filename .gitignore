@@ -40,3 +40,18 @@ adapters/workbuddy/skills/bim-bridge/mcp.generated.json
 /*.dwl2
 /*.dxf
 /*.pdf
+
+# Local agent state, archives, private models and build products.
+/.kimi-code/
+/.mcp.json
+/BIM Bridge_Claude Code/
+/docs/integration-2.0.0-alpha.4.md
+*.zip
+*.7z
+*.pdb
+*.dmp
+*.dll
+*.exe
+*.rvt
+*.rfa
+*.sqlite

@@ -1,5 +1,11 @@
 # Install BIM Bridge with a supported agent
 
+> [!IMPORTANT]
+> New native Host downloads are paused while release packages undergo privacy
+> review. The lightweight plugins and existing installations remain separate.
+> Wait for a verified replacement before installing or repairing the Host.
+> Keep signature and checksum checks enabled.
+
 The public installation request is intentionally the same one sentence in
 Codex, WorkBuddy, Kimi Code, and future supported agents:
 

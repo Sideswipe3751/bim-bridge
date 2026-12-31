@@ -4,6 +4,27 @@ Thank you for helping improve BIM Bridge. The project is an early release
 candidate, so reproducible reports and narrowly scoped changes are especially
 valuable.
 
+## Before your first commit
+
+Use the GitHub noreply address shown in your account email settings for both
+Git identities. Enable email privacy and protection against command line pushes
+that reveal your email. Review and run `python eng/install_privacy_hooks.py`
+once per clone with Python 3.10 or later. Rerun it after a guard or Python update.
+Linked worktrees share the installed hooks. If you use a custom hook directory,
+wire `eng/check_public_content.py --staged` into pre-commit and
+`eng/check_public_content.py --pre-push` into pre-push, passing Git's input.
+
+The local hooks check the index and the complete history of outgoing refs,
+including commits that later removed a file. Inspect reported object IDs locally.
+Never paste the matched content into an issue or public log. CI reports problems
+after upload, so run the local checks before publishing from another clone.
+
+Before uploading a Host archive, run
+`python eng/check_public_content.py --archive PATH_TO_FINAL_ZIP` on the exact
+signed distribution. Do not publish a failed scan. Keep build paths neutral,
+omit development manifests, caches and debug symbols, and review binary metadata
+and third-party notices separately. A Git hook cannot inspect a browser upload.
+
 ## Repository language
 
 Use English for all repository-facing content, including documentation, source

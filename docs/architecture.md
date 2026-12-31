@@ -1132,6 +1132,16 @@ This changes legal-material inclusion and metadata only: it introduces no
 runtime license check, agent dependency, installer consent flow, or alteration
 to signed release manifests and their pinned artifacts.
 
+## Publication privacy
+
+Local commit and push checks are opt-in per clone. They inspect staged content,
+identities and the reachable history of every outgoing tip. CI repeats the
+history check after upload. The checks report categories and object IDs without
+printing matched data. Before publication, scan the final Host ZIP separately,
+including nested archives and binary debug paths. Keep the release-channel
+signature, pinned hashes and existing installer validation intact. An unavailable
+signed release must stop installation. Never substitute a development build.
+
 ## Installer boundary
 
 The packaging phase is active for the Codex-only alpha preview. The Codex

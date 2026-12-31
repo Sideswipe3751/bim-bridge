@@ -1,5 +1,11 @@
 # BIM Bridge
 
+> [!IMPORTANT]
+> New native Host downloads are paused while release packages undergo privacy
+> review. The lightweight plugins and existing installations remain separate.
+> Wait for a verified replacement before installing or repairing the Host.
+> Keep signature and checksum checks enabled.
+
 [![CI](https://github.com/Sideswipe3751/bim-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/Sideswipe3751/bim-bridge/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/Sideswipe3751/bim-bridge?include_prereleases)](https://github.com/Sideswipe3751/bim-bridge/releases)

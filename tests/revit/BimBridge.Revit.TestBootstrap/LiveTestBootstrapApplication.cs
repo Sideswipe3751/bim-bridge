@@ -12,6 +12,7 @@ public sealed class LiveTestBootstrapApplication : IExternalApplication
     private const string RequestEnvironmentVariable = "BIM_BRIDGE_REVIT_LIVE_TEST_REQUEST";
     private static UIControlledApplication? _controlledApplication;
     private static LiveTestRequest? _request;
+    private static bool _homeReported;
     private static bool _ready;
     private static bool _exitRequested;
 
@@ -52,6 +53,7 @@ public sealed class LiveTestBootstrapApplication : IExternalApplication
         }
         _controlledApplication = null;
         _request = null;
+        _homeReported = false;
         _ready = false;
         _exitRequested = false;
         return Result.Succeeded;
@@ -64,8 +66,29 @@ public sealed class LiveTestBootstrapApplication : IExternalApplication
         {
             if (!_ready)
             {
-                InitializeDisposableDocument(uiApplication);
-                _ready = true;
+                if (_request.CreateThroughProvider)
+                {
+                    // The external MCP driver owns creation. Never adopt a user document.
+                    var current = uiApplication.ActiveUIDocument?.Document;
+                    if (!_homeReported)
+                    {
+                        if (current != null) throw new InvalidOperationException("Expected Revit Home.");
+                        TryWriteEvent("home.json", CreateEvent("home", uiApplication, null));
+                        _homeReported = true;
+                    }
+                    else if (current != null)
+                    {
+                        if (!PathsEqual(current.PathName, _request.DocumentPath))
+                            throw new InvalidOperationException("Unexpected project activated during startup.");
+                        TryWriteEvent("ready.json", CreateEvent("ready", uiApplication, null));
+                        _ready = true;
+                    }
+                }
+                else
+                {
+                    InitializeDisposableDocument(uiApplication);
+                    _ready = true;
+                }
             }
             if (File.Exists(Path.Combine(_request.RunDirectory, "finish.json")))
                 Finish(uiApplication);

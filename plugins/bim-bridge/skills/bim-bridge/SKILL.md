@@ -120,6 +120,15 @@ For every creation or update whose result can be checked:
 
 ## Tool selection
 
+- At Revit Home, list instances and search for `create_project` or
+  `open_project`. Inspect the discovered write schema, bind the exact
+  `instanceId` and supply an absolute local RVT `path`. Creation requires a
+  new file in an existing directory and accepts a template or unit system.
+  Preview first. After execution check the active document path before
+  modeling. A failed activation may have left the new file on disk.
+  If the connector lacks this capability, do not attempt a model write
+  without an active document.
+
 - Use `aec_get_document_info` for product, version, active document, units, and
   capabilities.
 - Use `aec_get_selection` before making assumptions about the user's selection.

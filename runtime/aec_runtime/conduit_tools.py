@@ -2,32 +2,55 @@
 
 from __future__ import annotations
 
+import math
+
 from .hosts import execute_connector_operation, load_instances, select_instance
 
 PROVIDER_ID = "bimbridge.conduit.v1"
 TOOLS = {
+    "find_open_conduit_ends": ("conduit.open_ends", "read", "Find straight Revit conduits with unconnected ends in a view, optionally within a plan region, with endpoint coordinates, outward directions and matching text-note labels."),
     "get_conduit_ends": ("conduit.ends", "read", "Read the indexed endpoints, coordinates and connection state of two straight Revit conduits."),
     "connect_conduits": ("conduit.connect", "write", "Connect two same-diameter Revit conduits at explicit endpoint indices using a direct connection, an elbow, or a bridge and two elbows."),
 }
 OPERATIONS = {operation: access for operation, access, _ in TOOLS.values()}
 IDENTITY = {"instanceId": {"type": "string", "minLength": 1},
             "documentTitle": {"type": "string", "minLength": 1}}
+REGION_KEYS = ("minX", "minY", "maxX", "maxY")
+COORDINATE_LIMIT = 1e7  # feet; rejects non-physical plan coordinates
+DEFAULT_LIMIT = 200
+MAX_LIMIT = 500
+MAX_LABEL_LENGTH = 100
 
 
 def input_schema(operation, *, include_target=False):
-    element_id = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
-    end_index = {"type": "integer", "enum": [0, 1]}
-    properties = {"firstId": element_id, "secondId": element_id}
-    if operation == "conduit.connect":
-        properties.update(firstEnd=end_index, secondEnd=end_index)
+    if operation not in OPERATIONS:
+        raise ValueError("Unknown conduit operation")
+    properties = {}
+    required = []
+    dependent = {"taskId": ["taskToken"], "taskToken": ["taskId"]}
+    if operation == "conduit.open_ends":
+        coordinate = {"type": "number", "minimum": -COORDINATE_LIMIT, "maximum": COORDINATE_LIMIT}
+        properties.update(
+            viewId={"type": "integer", "minimum": 1, "maximum": 2**63 - 1},
+            labelContains={"type": "string", "minLength": 1, "maxLength": MAX_LABEL_LENGTH},
+            limit={"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT},
+            **{key: dict(coordinate) for key in REGION_KEYS},
+        )
+        dependent.update({key: [other for other in REGION_KEYS if other != key] for key in REGION_KEYS})
+    else:
+        element_id = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1}
+        end_index = {"type": "integer", "enum": [0, 1]}
+        properties.update(firstId=element_id, secondId=element_id)
+        if operation == "conduit.connect":
+            properties.update(firstEnd=end_index, secondEnd=end_index)
+        required.extend(properties)
     if include_target:
         properties.update(IDENTITY)
-    required = list(properties)
+        required.extend(IDENTITY)
     properties.update(taskId={"type": "string", "minLength": 1},
                       taskToken={"type": "string", "minLength": 1})
     return {"type": "object", "properties": properties, "required": required,
-            "dependentRequired": {"taskId": ["taskToken"], "taskToken": ["taskId"]},
-            "additionalProperties": False}
+            "dependentRequired": dependent, "additionalProperties": False}
 
 
 def descriptor(probe=False):
@@ -56,9 +79,31 @@ def search(query, limit):
     tools = [
         {"provider": PROVIDER_ID, "name": name, "description": description, "access": access, "blocked": False}
         for name, (_, access, description) in TOOLS.items()
-        if not words or any(word in description.lower() for word in words)
+        if not words or any(word in (name + " " + description).lower() for word in words)
     ]
+    exact = query.strip().casefold().replace(" ", "_")
+    tools.sort(key=lambda item: item["name"] != exact)
     return {"tools": tools[:limit], "errors": []}
+
+
+def _validate_field(key, value, field):
+    kind = field["type"]
+    if kind == "string":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} must be a non-empty string")
+        if "maxLength" in field and len(value) > field["maxLength"]:
+            raise ValueError(f"{key} is too long")
+    elif kind == "number":
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"{key} must be a finite number")
+        if not field["minimum"] <= value <= field["maximum"]:
+            raise ValueError(f"{key} is out of range")
+    elif type(value) is not int:
+        raise ValueError(f"{key} must be an integer")
+    elif "enum" in field and value not in field["enum"]:
+        raise ValueError(f"{key} must be 0 or 1")
+    elif "minimum" in field and not field["minimum"] <= value <= field["maximum"]:
+        raise ValueError(f"{key} is out of range")
 
 
 def validate(operation, arguments, *, include_target=False):
@@ -69,17 +114,14 @@ def validate(operation, arguments, *, include_target=False):
     if ("taskId" in arguments) != ("taskToken" in arguments):
         raise ValueError("taskId and taskToken must be supplied together")
     for key, value in arguments.items():
-        field = shape["properties"][key]
-        if field["type"] == "string":
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"{key} must be a non-empty string")
-        elif type(value) is not int:
-            raise ValueError(f"{key} must be an integer")
-        elif "enum" in field and value not in field["enum"]:
-            raise ValueError(f"{key} must be 0 or 1")
-        elif "minimum" in field and not field["minimum"] <= value <= field["maximum"]:
-            raise ValueError(f"{key} is out of range")
-    if arguments["firstId"] == arguments["secondId"]:
+        _validate_field(key, value, shape["properties"][key])
+    if operation == "conduit.open_ends":
+        present = [key for key in REGION_KEYS if key in arguments]
+        if present and len(present) != len(REGION_KEYS):
+            raise ValueError("A region requires minX, minY, maxX and maxY together")
+        if present and (arguments["minX"] >= arguments["maxX"] or arguments["minY"] >= arguments["maxY"]):
+            raise ValueError("Region minimums must be less than maximums")
+    elif arguments["firstId"] == arguments["secondId"]:
         raise ValueError("Specify two distinct conduit IDs")
     return dict(arguments)
 
@@ -91,7 +133,7 @@ def execute(instance, operation, arguments, access, *, dry_run=False, timeout=30
     task_id, task_token = values.pop("taskId", None), values.pop("taskToken", None)
     if dry_run:
         if access != "write":
-            raise ValueError("Endpoint reads do not accept dryRun")
+            raise ValueError("Conduit reads do not accept dryRun")
         return {"status": "succeeded", "result": {"dryRun": True, "executed": False, **values}}
     return execute_connector_operation(
         instance, operation, values, access, timeout, task_id=task_id, task_token=task_token,

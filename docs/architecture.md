@@ -1,6 +1,7 @@
 # BIM Bridge architecture contract
 
-Last reviewed: 2026-11-02 (resident family jobs and bounded ready-queue scheduling;
+Last reviewed: 2026-12-31 (Revit project and document lifecycle, layered PDF,
+conduit discovery and agent adapters, resident family jobs and bounded scheduling,
 instance task coordination, concurrent audit journals,
 and disposable Revit 2024 furniture acceptance; prior adapter, staging and version
 authority contracts retained)
@@ -155,8 +156,8 @@ host-protocol types and do not reference an agent SDK.
 ## Target topology
 
 ```text
-Codex       WorkBuddy       Kimi Code       DeepSeek Harness       CLI / tests
-  |             |               |                  |                   |
+Codex    WorkBuddy    Kimi Code    Claude Code    DeepSeek Harness    CLI / tests
+  |          |            |             |               |                |
   +------------------------- agent / protocol adapters -------------------+
                                |
                   Versioned BIM Bridge Contract
@@ -192,7 +193,8 @@ An execution request contains at least:
 
 - a correlation ID and contract version;
 - an exact host selector for mutations: application, resolved release/API
-  variant, process/instance ID, and document identity;
+  variant, process/instance ID, and document identity. Only Revit project
+  creation and project or document opening may bind an explicit null document at Home;
 - a stable capability ID and typed arguments;
 - declared intent (`read` or `write`), timeout, cancellation, dry-run, and
   idempotency constraints;
@@ -246,6 +248,35 @@ tools, and the connector carries it as a backward-compatible structured
 operation on `/v1/execute`. No eleventh MCP tool or sixth connector route is
 introduced.
 
+`revit.project.create` and `revit.project.open` are structured writes exposed as
+`create_project` and `open_project` by the built-in Revit connector provider.
+The existing provider write tool and `/v1/execute` carry the selected operation
+and typed `project` options. Preview validates the route and arguments without
+dispatch. The Runtime binds an explicit instance to its current document or
+to an explicit `document: null` at Revit Home. The connector enforces that
+precondition both at admission and on the UI thread. Omitting the document
+is invalid. Ordinary model operations still require their document. Both
+project operations obey the instance task gate and refuse to interrupt a
+resident family session.
+
+The shared Revit host accepts absolute local RVT paths. Creation uses a local
+RTE template or a unit system (metric by default), saves a fresh file without
+overwrite, closes only its own background document and activates the new file.
+Opening accepts existing non-workshared projects saved in the current release.
+These file and activation operations run outside modeling transactions and
+cannot claim atomic rollback. The connector refreshes discovery and checks the
+active path before success. After failure callers must inspect the reported
+stage, created-file state and current document before a new request.
+
+`eng/Start-RevitProjectSession.ps1` launches an opt-in development session from
+Home using a signed, run-specific copy of the matrix build. This development
+copy includes the layered PDF core, adjacent self-contained composer and license.
+It requires project, document open, conduit discovery and export capabilities. It temporarily
+substitutes the matching current-user connector manifest and restores it when
+that child registers or startup fails. Tests use the checkout's MCP projection
+and disposable files. This does not upgrade the installed Host, change release
+certification, or modify the release installer.
+
 `revit.conduit.ends` and `revit.conduit.connect` are deterministic Revit host
 operations. The `bimbridge.conduit.v1` provider exposes endpoint inspection
 and connection through the existing MCP provider tools and the existing
@@ -256,6 +287,111 @@ links and the untouched ends before commit. The write preview validates
 arguments and routing without dispatching a mutation. The capability uses
 shared Revit source and does not depend on another installed add-in.
 
+`revit.conduit.open_ends` is the matching low-risk discovery capability,
+exposed as the read-only `find_open_conduit_ends` provider tool on the same
+provider, connector route and task gate. It replaces a user selection or
+ambient-authority `code.read` when an agent must find which conduits to
+connect. The shared Revit host collects straight conduits visible in the
+active view or an explicit `viewId` that have at least one unconnected end,
+optionally only ends inside a caller-supplied plan rectangle in internal feet,
+and returns each end's index, coordinates, outward axis direction and
+connection state, plus text notes whose text contains an optional label
+fragment. It opens no transaction and never mutates the model. Both the
+Runtime and the connector validate the query independently: no conduit pair,
+a complete finite region with minimums below maximums, a label of at most 100
+characters, and a result limit of 1-500 (default 200, with `matchedCount` and
+`truncated` evidence). Choosing pairs from these facts remains the calling
+agent's responsibility; the capability does not plan routes. Connectors that
+predate this capability do not advertise it and reject the operation with
+`unsupported_capability`.
+
+`revit.document.open` is an instance-scoped document lifecycle capability,
+exposed as the `open_document` write tool of the built-in
+`bimbridge.document.v1` provider over the existing `/v1/execute` route. It lets
+an agent recover unattended after starting or restarting Revit: every model
+operation requires an active document, so without it an agent cannot leave the
+Home screen. The request binds the exact instance, process and current document,
+including explicit null at Home. Both admission and UI execution check that
+snapshot. An active resident family session or transaction prevents opening.
+Both the Runtime and the connector require an absolute drive or
+UNC path to a `.rvt` file with no traversal, device, long-path, wildcard or
+alternate-stream form (`ConnectorDocumentPaths`); the product host then requires
+the file to exist and reads its header with `BasicFileInfo` before opening. A
+file saved by a later Revit is refused, and a workshared central model is
+refused unless the caller passes `detachFromCentral`, which opens it detached
+with worksets preserved. A central model already open in the target session
+is refused even when active. Requesting detach for a non-central file is also
+refused. For an already active non-central file, the host returns without
+opening anything. The host opens no model transaction and does
+not save: a model saved by an older release is upgraded in memory only and is
+reported as `upgradedInMemory`. While opening, it handles
+`UIApplication.DialogBoxShowing` by requesting cancellation and recording the outcome, dialog ID, kind and
+bounded message. Some prompts require operator intervention. Success requires that the requested document be active afterwards. The gateway preview checks local file existence and skips network access for UNC paths.
+Opening is not atomic and has no rollback. Contract v2 applies the same high-risk,
+request-bound approval and exact Home/active-document checks to all three
+project lifecycle operations. Previews do not claim a native model transaction.
+Launching or restarting the Autodesk process itself remains outside BIM Bridge;
+the agent adapter documents that procedure.
+
+### Layered PDF host capability (development)
+
+`revit.layered_pdf.catalog` and `revit.layered_pdf.export` are shared Revit host
+capabilities projected through the discoverable `bimbridge.layered_pdf.v1`
+provider, the existing ten MCP tools, and `/v1/execute`. Both bind an exact
+instance and active document and honor task ownership. The catalog is read-only;
+export is a high-risk write because it writes files and temporarily changes
+viewport placement/visibility, even though every isolation group is rolled back.
+Gateway dry-run validates arguments and routing only; it never exports or claims
+native validation of sheets or presets.
+
+The original Layered PDF engine is imported into `BimBridge.LayeredPdf.Core`
+(Autodesk-free geometry, naming and job data), shared `BimBridge.Revit/LayeredPdf`
+(native sheet isolation/export), and `BimBridge.LayeredPdf.Composer` (a separate
+self-contained Windows x64 process). There is no dependency on the separately
+installed ribbon add-in or its preferences. PDFsharp stays outside Revit and the
+Python Runtime. The existing matrix build compiles shared product code and
+publishes the composer adjacent to each adapter; development staging includes
+the core DLL and that subdirectory. A missing composer removes export from the
+connector's advertised capabilities. Source compilation on an installed release
+does not certify this new capability or change matrix certification.
+
+Export owns rollback-only `TransactionGroup` instances rather than entering the
+ordinary write transaction. Each temporary transaction uses the shared
+non-interactive failure preprocessor. Deadlines are checked between native
+exports; a running native `Document.Export` cannot be interrupted. Composition
+begins only after native groups have been rolled back, drains stdout/stderr
+concurrently, and has a bounded wait. The composer reopens the staged PDF and
+checks one page and the exact OCG count before publishing it. The returned
+`rolledBack` / `modelRestored` evidence concerns temporary **model** changes.
+Files are not in an atomic native transaction and are not automatically rolled
+back after a failure; the capability declares no whole-request rollback guarantee.
+
+Inputs explicitly select a base sheet and 1-100 source sheets with at most 250
+visible viewports and matching paper coordinates. Output uses a fresh GUID
+subdirectory below `%LOCALAPPDATA%\BIM Bridge\exports\revit\<release>`;
+caller-supplied paths and overwrite are unavailable. Existing ancestor links are
+refused before creating outputs. The result includes path, SHA-256, byte length,
+source IDs, viewport layer count, and model restoration evidence. A successful
+PDF has one OCG per viewport, a Sheet Base OCG, source-sheet groups and optional
+BOX copies. Unplaced standalone views, schedules without viewports and custom
+conduit-marker configuration are not exposed by this MCP slice. Existing GUI
+configuration and release installer behavior are unchanged.
+
+Before the PDF checks, the live acceptance driver previews and exercises
+both open operations against its already active disposable file, verifies
+the returned identity and checks bounded conduit discovery in the active view.
+Supplying an integrated family template also exercises project creation from
+Home, switching between two disposable projects, FIFO task ownership, the
+resident family lifecycle, a solid volume readback and view capture, and real
+straight conduit discovery, connection and cleanup. Central model detachment
+requires separate evidence. The driver then
+creates two drafting-view sheets in its disposable project, discovers and
+calls the provider over stdio MCP, exports
+the overlay, reads back the exact original viewport IDs, and cleans up its
+fixture. Portable engine, transport, routing and HTTP enforcement tests remain
+separate evidence. A blocked application startup or licensing error cannot count
+as native export acceptance. See `docs/layered-pdf.md` for invocation and current
+evidence.
 The resolver first removes ineligible candidates by target, runtime/API variant,
 health, trust, and policy. It then prefers the narrowest deterministic provider.
 An agent may request an eligible provider for reproducibility, but policy has the
@@ -421,6 +557,11 @@ Revit host owns document creation, activation, standard view preparation,
 save/close and abort. All actions require the instance task lease and exact
 current document identity. A session binds its created family and saved parking
 project to the same task owner; it cannot adopt another caller's document.
+Parking identity lasts only for that live family session. Once the family
+successfully closes on save or abort, the connector releases its reference
+to the parking project after creating the response. A later begin binds the
+then-active, independently validated saved project. Failed operations retain
+the original parking identity whenever the family session remains open.
 File outputs are constrained to the configured family workspace, have bounded
 job/document names, reject redirecting links and traversal, and never overwrite
 an existing delivery. Document lifecycle actions run outside the ordinary
@@ -505,6 +646,27 @@ project configuration and does not install, repair, upgrade, or uninstall the
 Host. Kimi's plugin and MCP approval UI remains the single agent-facing approval
 surface, while BIM Bridge retains policy and exact-target enforcement. This
 adapter is not certified until independent Kimi end-to-end acceptance passes.
+
+The experimental Claude Code adapter (`adapters/claude-code/**`, documented in
+`docs/claude-code-adapter.md`) is a repository-root Claude Code marketplace
+(`.claude-plugin/marketplace.json`) whose single plugin bundles a Skill, a
+relocatable stdio MCP declaration using `${CLAUDE_PLUGIN_ROOT}`, a read-only
+status probe, and a verified launcher wrapper with the same containment,
+reparse-point, hard-link, and SHA-256 checks as the DeepSeek Harness wrapper. It
+sets `BIM_BRIDGE_AGENT_ADAPTER=claude-code` and delegates to the neutral Host
+launcher. It does not edit Claude Code user or project configuration; its config
+generator only prints. Claude Code's permission prompt is the single
+agent-facing approval surface.
+
+Claude Code requires an existing, verified Host. Its read-only status probe
+reports a missing, outdated or damaged Host and stops. The adapter cannot install
+or sign connectors. Independent end-to-end acceptance remains outstanding.
+
+Google Antigravity has a verified installed-Host launcher and a separate opt-in
+checkout launcher for development. Both delegate to the same Runtime through
+stdio. Its configuration generator only prints JSON. Neither launcher provisions
+a Host, installs an Autodesk add-in or edits client configuration. See
+[the adapter guide](google-antigravity-adapter.md).
 
 DeepSeek Harness integration starts by mounting the same BIM Bridge MCP server, because
 DeepSeek's tool registry already accepts MCP-discovered tools. A later native
@@ -596,6 +758,8 @@ adapters/
   codex/                        # Codex plugin and skill
   workbuddy/                    # experimental WorkBuddy Skill/MCP adapter
   kimi/                         # experimental Kimi Plugin/Skill/MCP adapter
+  claude-code/                  # experimental Claude Code Plugin/Skill/MCP adapter
+  google-antigravity/           # verified Host and explicit development launchers
   deepseek-harness/             # experimental thin stdio-MCP adapter
   cli/                          # diagnostics and automation
 src/
@@ -938,6 +1102,15 @@ file creation only beneath
 structured providers first, then performs all Revit interaction through the
 version-independent MCP tools and an exact connector instance ID.
 
+The optional `-IntegratedFamilyTemplate` argument selects expanded Revit
+acceptance with the normal Revit startup window so an operator can see
+licensing prompts. Pass a local generic model RFT and use a project template with a
+level and conduit types. In this mode the bootstrap first attests Home in the
+child process and waits for `create_project` to activate the exact run-specific
+path. The driver verifies the file and active identity before continuing.
+A separate family workspace under the run directory contains only test jobs.
+The resulting family image requires review alongside the native checks.
+
 `eng/Run-AutoCADLiveAcceptance.ps1 -Version <year>` is the matrix-driven AutoCAD
 certification entry point. With `-IsolateCurrentUserPlugins` it temporarily moves
 only the installed current-user `BIM Bridge.bundle`, loads the exact signed test
@@ -988,6 +1161,8 @@ state exists, the live-test entry point signs only the generated adapter and
 bootstrap DLLs inside this repository after every build and verifies their
 Authenticode status before deployment. This trust is development-only and
 must never be reused as release signing or installed by the release installer.
+The development project-session helper also uses this existing trust state for
+its disposable connector copy. It does not establish new trust.
 
 ## Migration sequence
 

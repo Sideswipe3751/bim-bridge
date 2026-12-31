@@ -7,7 +7,9 @@ import uuid
 from typing import Any, Iterable
 
 from .audit import AuditTrail, ExecutionJournal
-from . import conduit_tools, coordination, family_sessions, job_provider
+from . import (
+    conduit_tools, coordination, document_tools, family_sessions, job_provider, layered_pdf, project_tools,
+)
 from .capabilities import (
     CapabilityDefinition,
     CapabilityRegistry,
@@ -75,10 +77,21 @@ REVIT_CAPTURE_TOOL = {
 }
 
 
-def _capture_search_match(query: str) -> bool:
-    words = [word for word in query.lower().replace("_", " ").split() if word]
-    haystack = "capture view screenshot image png export revit"
-    return not words or any(word in haystack for word in words)
+def _search_revit_tools(query: str) -> list[dict[str, Any]]:
+    words = query.lower().replace("_", " ").replace(".", " ").split()
+    entries = [
+        (REVIT_CAPTURE_TOOL["name"], REVIT_CAPTURE_TOOL["description"], "read",
+         "capture view screenshot image png export revit"),
+        *((name, description, "write", description.lower() + " " + operation)
+          for name, (operation, description) in project_tools.TOOLS.items()),
+    ]
+    matches = [
+        {"provider": REVIT_HOST_PROVIDER_ID, "name": name, "description": description,
+         "access": access, "blocked": False}
+        for name, description, access, keywords in entries
+        if not words or any(word in keywords for word in words)
+    ]
+    return sorted(matches, key=lambda item: -sum(word in item["name"] for word in words))
 
 
 def _validate_capture_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -115,7 +128,7 @@ def _validate_capture_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     return arguments
 
 
-def _target_from_instance(instance: dict[str, Any]) -> dict[str, Any]:
+def _target_from_instance(instance: dict[str, Any], *, include_home: bool = False) -> dict[str, Any]:
     target: dict[str, Any] = {
         "application": instance["application"],
         "release": instance["applicationVersion"],
@@ -134,6 +147,8 @@ def _target_from_instance(instance: dict[str, Any]) -> dict[str, Any]:
         target["document"] = {
             key: document.get(key) for key in ("id", "title", "path") if key in document
         }
+    elif include_home and "document" in instance and document is None:
+        target["document"] = None
     return target
 
 
@@ -212,10 +227,18 @@ class BimBridgeRuntime:
                 raise RuntimeRequestError("Task coordination dryRun must be boolean")
             if type(request.get("timeoutSeconds")) is not int or not 1 <= request["timeoutSeconds"] <= 1800:
                 raise RuntimeRequestError("Task coordination timeoutSeconds must be an integer within contract bounds")
+        if capability_id.startswith("revit.layered_pdf."):
+            layered_pdf.validate(capability_id.removeprefix("revit."), request.get("arguments"))
         if capability_id.startswith("revit.conduit."):
             conduit_tools.validate(capability_id.removeprefix("revit."), request.get("arguments"))
+        if capability_id == "revit.document.open":
+            document_tools.validate(request.get("arguments"))
+            project_tools.validate_target(target, request.get("dryRun"), request.get("timeoutSeconds"))
         if capability_id == "revit.family.session":
             family_sessions.validate(request.get("arguments"), intent)
+        if capability_id in project_tools.CAPABILITIES:
+            project_tools.validate(capability_id.removeprefix("revit."), request.get("arguments"))
+            project_tools.validate_target(target, request.get("dryRun"), request.get("timeoutSeconds"))
         plan = self.capabilities.resolve(
             capability_id,
             application=application,
@@ -223,7 +246,7 @@ class BimBridgeRuntime:
             intent=intent,
             host_capabilities=host_capabilities,
             exact_instance=bool(target.get("instanceId") and target.get("processId")),
-            exact_document=isinstance(target.get("document"), dict),
+            exact_document=isinstance(target.get("document"), dict) or project_tools.is_home_target(capability_id, target),
             provider_preference=request.get("providerPreference"),
             candidates=candidates,
         )
@@ -251,7 +274,12 @@ class BimBridgeRuntime:
         if not isinstance(target, dict):
             raise RuntimeRequestError("Request target must be an object")
         try:
-            instance = select_exact_target(target)
+            instance = select_exact_target(
+                target, allow_home=project_tools.is_home_target(request.get("capabilityId", ""), target)
+            )
+            if request.get("capabilityId") in project_tools.LIFECYCLE_CAPABILITIES:
+                if target.get("apiVariant") != _target_from_instance(instance)["apiVariant"]:
+                    raise RuntimeRequestError("Revit project target API variant changed")
             plan, decision = self.prepare(
                 request, host_capabilities=instance.get("capabilities", [])
             )
@@ -278,6 +306,9 @@ class BimBridgeRuntime:
                 started_at=started,
             )
 
+        host_evidence = _target_from_instance(
+            instance, include_home=request["capabilityId"] in project_tools.LIFECYCLE_CAPABILITIES
+        )
         if decision["status"] != "allowed":
             audit_id = self.audit.record(
                 correlation_id, "execution.rejected", {"stage": "policy", "decision": decision}
@@ -285,7 +316,7 @@ class BimBridgeRuntime:
             return normalize_execution_result(
                 request,
                 provider_id=plan.selected.provider_id,
-                host_evidence=_target_from_instance(instance),
+                host_evidence=host_evidence,
                 provider_result={
                     "status": "rejected",
                     "errors": [
@@ -307,7 +338,7 @@ class BimBridgeRuntime:
             return normalize_execution_result(
                 request,
                 provider_id=plan.selected.provider_id,
-                host_evidence=_target_from_instance(instance),
+                host_evidence=host_evidence,
                 provider_result={
                     "status": "rejected",
                     "errors": [
@@ -338,13 +369,17 @@ class BimBridgeRuntime:
                         if isinstance(arguments, dict) else arguments,
                     ),
                 )
-                if provider_result.get("status") == "succeeded"
+                if provider_result.get("status") == "succeeded" and not (
+                    request.get("dryRun") and request.get("capabilityId") in (
+                        *project_tools.LIFECYCLE_CAPABILITIES, "revit.layered_pdf.export"
+                    )
+                )
                 else verification_result(request.get("verification"))
             )
             result = normalize_execution_result(
                 request,
                 provider_id=plan.selected.provider_id,
-                host_evidence=_target_from_instance(instance),
+                host_evidence=host_evidence,
                 provider_result=provider_result,
                 audit_id=execution_audit_id,
                 started_at=started,
@@ -357,7 +392,7 @@ class BimBridgeRuntime:
             return normalize_execution_result(
                 request,
                 provider_id=plan.selected.provider_id,
-                host_evidence=_target_from_instance(instance),
+                host_evidence=host_evidence,
                 provider_result={
                     "status": "failed",
                     "errors": [
@@ -388,6 +423,11 @@ class BimBridgeRuntime:
         if capability_id == "revit.family.session":
             return family_sessions.execute(instance, request.get("arguments"), str(request["intent"]),
                 dry_run=request.get("dryRun", False), timeout=int(request.get("timeoutSeconds", 30)))
+        if capability_id in project_tools.CAPABILITIES:
+            return project_tools.execute(
+                instance, capability_id.removeprefix("revit."), request["arguments"],
+                dry_run=request["dryRun"], timeout=request["timeoutSeconds"],
+            )
         if capability_id.endswith(".document.info"):
             value = connector_request(instance, "GET", "/v1/info")
             return {"status": "succeeded", "result": value}
@@ -400,11 +440,19 @@ class BimBridgeRuntime:
                 )
             value = connector_request(instance, "GET", "/v1/selection")
             return {"status": "succeeded", "result": value}
+        if capability_id.startswith("revit.layered_pdf."):
+            return layered_pdf.execute(instance, capability_id.removeprefix("revit."), request.get("arguments"),
+                str(request["intent"]), dry_run=request.get("dryRun", False), timeout=request.get("timeoutSeconds", 300))
         if capability_id.startswith("revit.conduit."):
             return conduit_tools.execute(
                 instance, capability_id.removeprefix("revit."), request.get("arguments"),
                 str(request["intent"]), dry_run=request.get("dryRun", False),
                 timeout=int(request.get("timeoutSeconds", 30)),
+            )
+        if capability_id == "revit.document.open":
+            return document_tools.execute(
+                instance, "document.open", request.get("arguments"), str(request["intent"]),
+                dry_run=request.get("dryRun", False), timeout=int(request.get("timeoutSeconds", 30)),
             )
         if capability_id == "revit.view.capture":
             arguments = dict(request.get("arguments", {}))
@@ -478,7 +526,7 @@ class BimBridgeRuntime:
         arguments: dict[str, Any],
         *, dry_run: bool = False,
     ) -> tuple[dict[str, Any], RoutePlan]:
-        target = _target_from_instance(instance)
+        target = _target_from_instance(instance, include_home=f"revit.{capability_suffix}" in project_tools.LIFECYCLE_CAPABILITIES)
         capability_id = f"{instance['application']}.{capability_suffix}"
         request = self._legacy_request(capability_id, intent, target, arguments, dry_run=dry_run)
         plan = self.capabilities.resolve(
@@ -488,7 +536,7 @@ class BimBridgeRuntime:
             intent=intent,
             host_capabilities=instance.get("capabilities", []),
             exact_instance=True,
-            exact_document="document" in target,
+            exact_document=isinstance(target.get("document"), dict) or project_tools.is_home_target(capability_id, target),
             compatibility_v1=True,
         )
         decision = self.policy.evaluate(request, plan.capability, plan, compatibility_v1=True)
@@ -550,7 +598,9 @@ class BimBridgeRuntime:
 
     def list_providers(self, probe: bool = False) -> dict[str, Any]:
         result = self.providers.list(probe=probe)
+        result["providers"].append(layered_pdf.descriptor(probe))
         result["providers"].append(conduit_tools.descriptor(probe))
+        result["providers"].append(document_tools.descriptor(probe))
         result["providers"].append(coordination.descriptor(probe))
         result["providers"].append(family_sessions.descriptor(probe))
         result["providers"].append(job_provider.descriptor(probe))
@@ -559,7 +609,7 @@ class BimBridgeRuntime:
             instance
             for instance in instances
             if instance.get("application") == "revit"
-            and "view.capture" in instance.get("capabilities", [])
+            and any(op in instance.get("capabilities", []) for op in ("view.capture", *project_tools.OPERATIONS))
         ]
         result["providers"].append(
             {
@@ -568,10 +618,10 @@ class BimBridgeRuntime:
                 "version": "1",
                 "application": "revit",
                 "status": "ready" if ready else ("unavailable" if probe else "configured"),
-                "toolCount": 1,
+                "toolCount": 1 + len(project_tools.TOOLS),
                 "error": None
                 if ready or not probe
-                else "No running Revit connector advertises view.capture",
+                else "No running Revit connector advertises view capture or project tools",
                 "source": "builtin-host",
             }
         )
@@ -581,8 +631,12 @@ class BimBridgeRuntime:
     def search_provider_tools(
         self, query: str, provider_id: str | None, limit: int
     ) -> dict[str, Any]:
+        if provider_id == layered_pdf.PROVIDER_ID:
+            return layered_pdf.search(query, limit)
         if provider_id == conduit_tools.PROVIDER_ID:
             return conduit_tools.search(query, limit)
+        if provider_id == document_tools.PROVIDER_ID:
+            return document_tools.search(query, limit)
         if provider_id == job_provider.PROVIDER_ID:
             return job_provider.search(query, limit)
         if provider_id == family_sessions.PROVIDER_ID:
@@ -590,39 +644,26 @@ class BimBridgeRuntime:
         if provider_id == coordination.COORDINATION_PROVIDER_ID:
             return coordination.search(query, limit)
         if provider_id == REVIT_HOST_PROVIDER_ID:
-            return {
-                "tools": [
-                    {
-                        "provider": REVIT_HOST_PROVIDER_ID,
-                        "name": REVIT_CAPTURE_TOOL["name"],
-                        "description": REVIT_CAPTURE_TOOL["description"],
-                        "access": "read",
-                        "blocked": False,
-                    }
-                ]
-                if _capture_search_match(query)
-                else [],
-                "errors": [],
-            }
+            return {"tools": _search_revit_tools(query)[:limit], "errors": []}
         result = self.providers.search(query, provider_id, limit)
-        if provider_id is None and _capture_search_match(query):
-            result["tools"].append(
-                {
-                    "provider": REVIT_HOST_PROVIDER_ID,
-                    "name": REVIT_CAPTURE_TOOL["name"],
-                    "description": REVIT_CAPTURE_TOOL["description"],
-                    "access": "read",
-                    "blocked": False,
-                }
-            )
-            result["tools"] = result["tools"][:limit]
         if provider_id is None:
-            result["tools"] = (result["tools"] + conduit_tools.search(query, limit)["tools"] + coordination.search(query, limit)["tools"] + family_sessions.search(query, limit)["tools"] + job_provider.search(query, limit)["tools"])[:limit]
+            tools = result["tools"] + _search_revit_tools(query)
+            for provider in (conduit_tools, document_tools, layered_pdf, coordination, family_sessions, job_provider):
+                tools.extend(provider.search(query, limit)["tools"])
+            # Prefer an exact tool name even if another provider also matched a word.
+            exact = query.casefold().strip().replace(" ", "_")
+            if exact:
+                tools.sort(key=lambda item: item["name"].casefold() != exact)
+            result["tools"] = tools[:limit]
         return result
 
     def provider_schema(self, provider_id: str, tool_name: str) -> dict[str, Any]:
+        if provider_id == layered_pdf.PROVIDER_ID:
+            return layered_pdf.schema(tool_name)
         if provider_id == conduit_tools.PROVIDER_ID:
             return conduit_tools.schema(tool_name)
+        if provider_id == document_tools.PROVIDER_ID:
+            return document_tools.schema(tool_name)
         if provider_id == job_provider.PROVIDER_ID:
             return job_provider.schema(tool_name)
         if provider_id == family_sessions.PROVIDER_ID:
@@ -630,12 +671,41 @@ class BimBridgeRuntime:
         if provider_id == coordination.COORDINATION_PROVIDER_ID:
             return coordination.schema(tool_name)
         if provider_id == REVIT_HOST_PROVIDER_ID:
+            if tool_name in project_tools.TOOLS:
+                return {"provider": provider_id, "tool": project_tools.schema(tool_name), "access": "write"}
             if tool_name != REVIT_CAPTURE_TOOL["name"]:
                 raise RuntimeRequestError(
                     f"Provider {provider_id} does not expose {tool_name}"
                 )
             return {"provider": provider_id, "tool": REVIT_CAPTURE_TOOL, "access": "read"}
         return self.providers.schema(provider_id, tool_name)
+
+    def _invoke_revit_project(
+        self, name: str, arguments: dict[str, Any], access: str, dry_run: bool, timeout: int
+    ) -> dict[str, Any]:
+        if access != "write":
+            raise RuntimeRequestError(f"{name} requires write access")
+        operation, _ = project_tools.TOOLS[name]
+        values = project_tools.validate(operation, arguments, include_target=True)
+        instance = select_instance({"application": "revit", "instanceId": values.pop("instanceId")})
+        project_tools.validate_target(_target_from_instance(instance, include_home=True), dry_run, timeout)
+        request, plan = self._plan_connector(instance, operation, "write", values, dry_run=dry_run)
+        if not dry_run:
+            plan.mark_execution_started()
+        try:
+            result = project_tools.execute(instance, operation, values, dry_run=dry_run, timeout=timeout)
+        except Exception:
+            self.audit.record(request["correlationId"], "execution.failed", {"operation": operation})
+            raise
+        status = "previewed" if dry_run else result.get("status", "failed")
+        self.audit.record(request["correlationId"], "execution.completed", {
+            "operation": operation, "status": status, "taskId": values.get("taskId"),
+        })
+        return {
+            "status": status, "provider": REVIT_HOST_PROVIDER_ID, "tool": name, "access": access,
+            "dryRun": dry_run, "simulationLevel": "gateway" if dry_run else "none",
+            "result": result, **({"willExecute": False} if dry_run else {}),
+        }
 
     def _invoke_revit_capture(
         self, arguments: dict[str, Any], requested_access: str, timeout: int
@@ -722,8 +792,12 @@ class BimBridgeRuntime:
         dry_run: bool,
         timeout: int,
     ) -> dict[str, Any]:
+        if provider_id == layered_pdf.PROVIDER_ID:
+            return layered_pdf.invoke(self, tool_name, arguments, requested_access, dry_run, timeout)
         if provider_id == conduit_tools.PROVIDER_ID:
             return conduit_tools.invoke(self, tool_name, arguments, requested_access, dry_run, timeout)
+        if provider_id == document_tools.PROVIDER_ID:
+            return document_tools.invoke(self, tool_name, arguments, requested_access, dry_run, timeout)
         if provider_id == job_provider.PROVIDER_ID:
             return job_provider.invoke(self, tool_name, arguments, requested_access, dry_run, timeout)
         if provider_id == family_sessions.PROVIDER_ID:
@@ -731,6 +805,8 @@ class BimBridgeRuntime:
         if provider_id == coordination.COORDINATION_PROVIDER_ID:
             return coordination.invoke(self, tool_name, arguments, requested_access, dry_run, timeout)
         if provider_id == REVIT_HOST_PROVIDER_ID:
+            if tool_name in project_tools.TOOLS:
+                return self._invoke_revit_project(tool_name, arguments, requested_access, dry_run, timeout)
             if tool_name != REVIT_CAPTURE_TOOL["name"]:
                 raise RuntimeRequestError(
                     f"Provider {provider_id} does not expose {tool_name}"

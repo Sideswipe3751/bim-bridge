@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from . import layered_pdf
 from .conduit_tools import OPERATIONS as CONDUIT_OPERATIONS, input_schema as conduit_input_schema
+from . import project_tools
+from .document_tools import input_schema as document_input_schema
 
 
 class CapabilityError(RuntimeError):
@@ -252,6 +255,44 @@ def default_registry() -> CapabilityRegistry:
                             candidates=(connector,),
                         )
                         for operation, access in CONDUIT_OPERATIONS.items()
+                    ]
+                    if application == "revit"
+                    else []
+                ),
+                *([
+                    CapabilityDefinition(
+                        f"revit.{operation}", "revit", (access,), "low" if access == "read" else "high",
+                        input_schema=layered_pdf.input_schema(operation), output_schema=layered_pdf.output_schema(operation),
+                        required_host_capabilities=(operation,), supports_dry_run=access == "write",
+                        idempotency="guaranteed" if access == "read" else "none",
+                        transaction_guarantee="none", rollback_guarantee="none", candidates=(connector,),
+                    ) for operation, access in layered_pdf.OPERATIONS.items()
+                ] if application == "revit" else []),
+                *(
+                    [
+                        *(
+                            CapabilityDefinition(
+                                f"revit.{operation}", "revit", ("write",), "high",
+                                input_schema=project_tools.input_schema(operation),
+                                required_host_capabilities=(operation,),
+                                supports_dry_run=True,
+                                verification_guarantee="readback",
+                                candidates=(connector,),
+                            )
+                            for operation in project_tools.OPERATIONS
+                        ),
+                        # Instance-scoped lifecycle operation: no model transaction,
+                        # requires an exact current document or explicit Home state.
+                        CapabilityDefinition(
+                            "revit.document.open", "revit", ("write",), "high",
+                            input_schema=document_input_schema(),
+                            required_host_capabilities=("document.open",),
+                            supports_dry_run=True,
+                            transaction_guarantee="none",
+                            rollback_guarantee="none",
+                            verification_guarantee="readback",
+                            candidates=(connector,),
+                        )
                     ]
                     if application == "revit"
                     else []

@@ -1,0 +1,20 @@
+{
+  "name": "bim-bridge",
+  "owner": {
+    "name": "BIM Bridge"
+  },
+  "metadata": {
+    "description": "BIM Bridge adapters for Autodesk Revit and AutoCAD"
+  },
+  "plugins": [
+    {
+      "name": "bim-bridge",
+      "source": "./adapters/claude-code",
+      "description": "Connect Claude Code to the installed BIM Bridge Runtime for Revit and AutoCAD automation.",
+      "version": "2.0.0-alpha.4",
+      "category": "productivity",
+      "homepage": "https://github.com/Sideswipe3751/bim-bridge",
+      "license": "PolyForm-Noncommercial-1.0.0"
+    }
+  ]
+}

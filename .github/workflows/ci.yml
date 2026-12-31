@@ -23,7 +23,9 @@ jobs:
 
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
-          dotnet-version: "10.0.x"
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: Validate plugin manifests
         shell: pwsh
@@ -34,6 +36,9 @@ jobs:
           python -m json.tool protocol/v1/baseline.json > $null
           python -m json.tool protocol/v2/aec-contract.schema.json > $null
           python -m json.tool .agents/plugins/marketplace.json > $null
+          python -m json.tool .claude-plugin/marketplace.json > $null
+          python -m json.tool adapters/claude-code/.claude-plugin/plugin.json > $null
+          python -m json.tool adapters/claude-code/.mcp.json > $null
 
       - name: Run installer contract tests
         shell: powershell
@@ -64,6 +69,14 @@ jobs:
         shell: powershell
         run: .\tests\adapters\kimi\Test-KimiAdapter.ps1
 
+      - name: Validate Google Antigravity adapter
+        shell: powershell
+        run: .\tests\adapters\google-antigravity\Test-GoogleAntigravityAdapter.ps1
+
+      - name: Validate Claude Code adapter
+        shell: powershell
+        run: .\tests\adapters\claude-code\Test-ClaudeCodeAdapter.ps1
+
       - name: Validate DeepSeek Harness adapter
         shell: powershell
         run: .\tests\adapters\deepseek-harness\Test-DeepSeekHarnessAdapter.ps1
@@ -73,6 +86,7 @@ jobs:
         run: |
           .\tests\architecture\Test-RevitVersionArchitecture.ps1 -WithoutAutodesk
           .\tests\architecture\Test-RevitRuntimeResolution.ps1
+          .\tests\architecture\Test-RevitProjectSession.ps1
           .\tests\architecture\Test-AutoCADVersionArchitecture.ps1 -WithoutAutodesk
           .\tests\architecture\Test-BimBridgeVersionAuthority.ps1
 
@@ -84,6 +98,11 @@ jobs:
 
       - name: Run MCP tests
         run: python -m unittest discover -s tests/mcp -p "test_*.py"
+
+      - name: Run layered PDF engine tests
+        run: |
+          dotnet test tests/BimBridge.LayeredPdf.Core.Tests -c Release
+          dotnet test tests/BimBridge.LayeredPdf.Composer.Tests -c Release
 
       - name: Run shared bridge tests
         # Two constraints the matrix adapter builds already apply. The shared

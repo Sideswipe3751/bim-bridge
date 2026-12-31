@@ -8,9 +8,15 @@ using BimBridge.Host;
 
 var tests = new List<(string Name, Func<Task> Run)>
 {
+    ("layered PDF option validation", TestLayeredPdfOptions),
     ("family path containment and lifecycle timing", FamilySessionTests.Run),
+    ("Revit local project and template path validation", RevitProjectPathTests.Run),
     ("exclusive task coordinator FIFO, expiry and races", TaskCoordinatorTests.Run),
     ("task control HTTP enforcement", TaskCoordinatorTests.RunHttp),
+    ("conduit open-ends query validation", ConduitOpenEndsTests.RunHttp),
+    ("central model detach and activation policy", DocumentOpenTests.RunCentralModelPolicy),
+    ("document path shape rules", DocumentOpenTests.RunPaths),
+    ("document.open instance-scoped request validation", DocumentOpenTests.RunHttp),
     ("authenticated bridge and descriptor lifecycle", TestBridge),
     ("descriptor refresh tolerates a locked reader", TestDescriptorRefreshWhileLocked),
     ("request status is terminal once completed", TestTerminalStatus),
@@ -69,6 +75,23 @@ static Task TestDescriptorRefreshWhileLocked()
 }
 if (failures.Count > 0) throw new Exception(string.Join(Environment.NewLine, failures));
 
+static Task TestLayeredPdfOptions()
+{
+    new ConnectorLayeredPdfOptions { BaseSheetId=1, SheetIds=new List<long>{2,3} }.Validate();
+    foreach(var options in new[] {
+        new ConnectorLayeredPdfOptions {BaseSheetId=1,SheetIds=new List<long>{2,2}},
+        new ConnectorLayeredPdfOptions {BaseSheetId=0,SheetIds=new List<long>{2}},
+        new ConnectorLayeredPdfOptions {BaseSheetId=1,SheetIds=new List<long>{2},FileStem="../escape"},
+        new ConnectorLayeredPdfOptions {BaseSheetId=1,SheetIds=new List<long>{2},FileStem="CON"},
+        new ConnectorLayeredPdfOptions {BaseSheetId=1,SheetIds=new List<long>{2},SetupName=" "}})
+    {
+        bool rejected=false;
+        try { options.Validate(); } catch(ArgumentException) { rejected=true; }
+        Assert(rejected,"invalid layered PDF options were accepted");
+    }
+    return Task.CompletedTask;
+}
+
 static async Task TestBridge()
 {
     var directory = Path.Combine(Path.GetTempPath(), "bim-bridge-host-tests", Guid.NewGuid().ToString("N"));
@@ -117,6 +140,20 @@ static async Task TestBridge()
         Assert(executor.LastOperation == "view.capture", "view.capture operation was not preserved");
         Assert(executor.LastViewCapture?.ViewName == "{3D}", "view selector was not preserved");
         Assert(executor.LastViewCapture?.PixelSize == 1200, "capture pixel size was not preserved");
+        var exactTarget = new {application="revit",release="2024",instanceId=executor.GetCachedInfo().InstanceId,
+            processId=Process.GetCurrentProcess().Id,document=new {id="doc-1",title="Test"}};
+        var pdfOptions = new ConnectorLayeredPdfOptions {BaseSheetId=11,SheetIds=new List<long>{12,13}};
+        using var pdfBody = new StringContent(JsonSerializer.Serialize(new {mode="write",operation="layered_pdf.export",target=exactTarget,layeredPdf=pdfOptions}),Encoding.UTF8,"application/json");
+        var pdfResponse = await client.PostAsync("/v1/execute",pdfBody);
+        Assert(pdfResponse.StatusCode==HttpStatusCode.Accepted,"layered PDF export was not accepted");
+        Assert(executor.LastLayeredPdf?.BaseSheetId==11 && executor.LastLayeredPdf.SheetIds.SequenceEqual(new long[]{12,13}),"layered PDF options were lost");
+        using var wrongMode = new StringContent(JsonSerializer.Serialize(new {mode="read",operation="layered_pdf.export",target=exactTarget,layeredPdf=pdfOptions}),Encoding.UTF8,"application/json");
+        Assert((await client.PostAsync("/v1/execute",wrongMode)).StatusCode==HttpStatusCode.BadRequest,"PDF export accepted read mode");
+        using var noTarget = new StringContent(JsonSerializer.Serialize(new {mode="write",operation="layered_pdf.export",layeredPdf=pdfOptions}),Encoding.UTF8,"application/json");
+        Assert((await client.PostAsync("/v1/execute",noTarget)).StatusCode==HttpStatusCode.BadRequest,"PDF export accepted a missing document target");
+        pdfOptions.SheetIds = new List<long>{12,12};
+        using var duplicates = new StringContent(JsonSerializer.Serialize(new {mode="write",operation="layered_pdf.export",target=exactTarget,layeredPdf=pdfOptions}),Encoding.UTF8,"application/json");
+        Assert((await client.PostAsync("/v1/execute",duplicates)).StatusCode==HttpStatusCode.BadRequest,"PDF export accepted duplicate sheets");
         server.Dispose();
         Assert(!File.Exists(descriptorPath), "descriptor survived clean shutdown");
     }
@@ -193,6 +230,10 @@ sealed class FakeExecutor : IConnectorExecutor
     public string DocumentTitle { get; set; } = "Test";
     public string? LastOperation { get; private set; }
     public ConnectorViewCaptureOptions? LastViewCapture { get; private set; }
+    public ConnectorLayeredPdfOptions? LastLayeredPdf { get; private set; }
+    public ConnectorConduitOptions? LastConduit { get; private set; }
+    public ConnectorDocumentOpenOptions? LastDocumentOpen { get; private set; }
+    public List<string> Capabilities { get; } = new List<string> { "document.info", "selection.read", "view.capture", "code.read", "code.write", "layered_pdf.export", "layered_pdf.catalog" };
 
     public ConnectorInfo GetCachedInfo() => new ConnectorInfo
     {
@@ -200,14 +241,17 @@ sealed class FakeExecutor : IConnectorExecutor
         Application = "revit",
         ApplicationVersion = "2024",
         ProcessId = Process.GetCurrentProcess().Id,
-        Document = new DocumentDescriptor { Id = "doc-1", Title = DocumentTitle },
-        Capabilities = new List<string> { "document.info", "selection.read", "view.capture", "code.read", "code.write" }
+        Document = DocumentTitle.Length == 0 ? null : new DocumentDescriptor { Id = "doc-1", Title = DocumentTitle },
+        Capabilities = new List<string>(Capabilities)
     };
 
     public void Submit(ConnectorRequest request)
     {
         LastOperation = request.Operation;
         LastViewCapture = request.ViewCapture;
+        LastLayeredPdf = request.LayeredPdf;
+        LastConduit = request.Conduit;
+        LastDocumentOpen = request.DocumentOpen;
         request.SetStatus(ConnectorRequestStatus.Running);
         request.Complete(new ConnectorCompletion
         {

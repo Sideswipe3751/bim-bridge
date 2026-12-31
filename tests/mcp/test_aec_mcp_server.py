@@ -131,6 +131,7 @@ class McpServerTests(unittest.TestCase):
                 "view.capture",
                 "conduit.ends",
                 "conduit.connect",
+                "conduit.open_ends",
                 "code.read",
                 "code.write",
             ],
@@ -319,12 +320,95 @@ class McpServerTests(unittest.TestCase):
         self.assertNotIn("code", FakeConnector.last_execute)
 
 
+    def test_project_tools_discover_preview_and_execute_from_revit_home(self):
+        provider = "revit.connector.v1"
+        descriptor = Path(self.temp.name, "revit-one.json")
+        instance = json.loads(descriptor.read_text(encoding="utf-8"))
+        instance["document"] = None
+        instance["capabilities"] = ["project.create", "project.open"]
+        descriptor.write_text(json.dumps(instance), encoding="utf-8")
+        self.write_descriptor("revit-two", self.http.server_port)
+        listed = MCP.invoke_tool("aec_list_providers", {"probe": True})
+        host = next(p for p in listed["providers"] if p["id"] == provider)
+        self.assertEqual(("ready", 3), (host["status"], host["toolCount"]))
+        for filters in ({"provider": provider}, {}):
+            tools = MCP.invoke_tool("aec_search_provider_tools", {"query": "project", **filters})
+            self.assertEqual({"create_project", "open_project"},
+                             {t["name"] for t in tools["tools"] if t["provider"] == provider})
+        for action in ("create", "open"):
+            tool = {"provider": provider, "toolName": action + "_project"}
+            top = MCP.invoke_tool("aec_search_provider_tools", {
+                "provider": provider, "query": tool["toolName"], "limit": 1,
+            })
+            self.assertEqual(tool["toolName"], top["tools"][0]["name"])
+            schema = MCP.invoke_tool("aec_get_provider_tool_schema", tool)
+            self.assertEqual("write", schema["access"])
+            self.assertTrue(schema["tool"]["annotations"]["destructiveHint"])
+            self.assertEqual({"instanceId", "path"}, set(schema["tool"]["inputSchema"]["required"]))
+            args = {"instanceId": "revit-one", "path": r"C:\work\新项目.rvt",
+                    "taskId": "owner", "taskToken": "private-token"}
+            write = {**tool, "arguments": args}
+            FakeConnector.last_execute = None
+            preview = MCP.invoke_tool("aec_call_provider_write", {**write, "dryRun": True})
+            self.assertEqual("previewed", preview["status"])
+            self.assertFalse(preview["willExecute"])
+            self.assertNotIn("private-token", json.dumps(preview))
+            with self.assertRaisesRegex(RuntimeError, "write access"):
+                MCP.invoke_tool("aec_call_provider_read", write)
+            self.assertIsNone(FakeConnector.last_execute)
+            result = MCP.invoke_tool("aec_call_provider_write", {**write, "dryRun": False, "timeoutSeconds": 120})
+            self.assertEqual("succeeded", result["status"])
+            sent = FakeConnector.last_execute
+            self.assertEqual("project." + action, sent["operation"])
+            self.assertEqual("write", sent["mode"])
+            self.assertEqual("revit-one", sent["target"]["instanceId"])
+            self.assertIsNone(sent["target"]["document"])
+            self.assertEqual("owner", sent["taskId"])
+            self.assertEqual("private-token", sent["taskToken"])
+            self.assertEqual(120, sent["timeoutSeconds"])
+            expected = {"path": args["path"]}
+            if action == "create":
+                expected["unitSystem"] = "metric"
+            self.assertEqual(expected, sent["project"])
+            self.assertNotIn("code", sent)
+
+    def test_project_tools_validate_and_bind_the_active_document(self):
+        args = {"instanceId": "revit-one", "path": r"D:\work\result.rvt"}
+        write = {"provider": "revit.connector.v1", "toolName": "create_project", "dryRun": False}
+        FakeConnector.last_execute = None
+        with self.assertRaisesRegex(RuntimeError, "does not advertise"):
+            MCP.invoke_tool("aec_call_provider_write", {**write, "arguments": args})
+        descriptor = Path(self.temp.name, "revit-one.json")
+        instance = json.loads(descriptor.read_text(encoding="utf-8"))
+        instance["capabilities"].extend(["project.create", "project.open"])
+        descriptor.write_text(json.dumps(instance), encoding="utf-8")
+        for invalid in ({"path": args["path"]}, {**args, "instanceId": "  "}, {**args, "taskId": "x"},
+                        {**args, "unitSystem": "ft"}, {**args, "templatePath": r"D:\test.rfa"},
+                        {**args, "unitSystem": "metric", "templatePath": r"D:\test.rte"},
+                        {**args, "path": "relative.rvt"}, {**args, "path": r"C:\tmp\..\evil.rvt"},
+                        {**args, "path": r"C:\nul\demo.rvt"}, {**args, "path": "C://demo.rvt"},
+                        {**args, "path": r"\\server\share\test.rvt"}, {**args, "path": "C:/a.rvt:b.rvt"},
+                        {**args, "code": "unexpected"}, {**args, "overwrite": True}):
+            with self.subTest(arguments=invalid), self.assertRaises(ValueError):
+                MCP.invoke_tool("aec_call_provider_write", {**write, "arguments": invalid})
+        with self.assertRaises(ValueError):
+            MCP.invoke_tool("aec_call_provider_write", {
+                **write, "toolName": "open_project", "arguments": {**args, "unitSystem": "metric"}
+            })
+        self.assertIsNone(FakeConnector.last_execute)
+        for options in ({"unitSystem": "imperial"}, {"templatePath": r"D:\test.rte"}):
+            MCP.invoke_tool("aec_call_provider_write", {**write, "arguments": {**args, **options}})
+            sent = FakeConnector.last_execute
+            self.assertEqual(instance["document"], sent["target"]["document"])
+            self.assertEqual({"path": args["path"], **options}, sent["project"])
+
     def test_builtin_conduit_preview_and_exact_target_dispatch(self):
         provider = "bimbridge.conduit.v1"
         arguments = {"instanceId": "revit-one", "documentTitle": "Test", "firstId": 42, "secondId": 43}
         self.write_descriptor("revit-two", self.http.server_port)
         tools = MCP.invoke_tool("aec_search_provider_tools", {"query": "conduit", "provider": provider})
-        self.assertEqual({"get_conduit_ends", "connect_conduits"}, {tool["name"] for tool in tools["tools"]})
+        self.assertEqual({"find_open_conduit_ends", "get_conduit_ends", "connect_conduits"},
+                         {tool["name"] for tool in tools["tools"]})
         read = {"provider": provider, "toolName": "get_conduit_ends", "arguments": arguments}
         self.assertEqual("succeeded", MCP.invoke_tool("aec_call_provider_read", read)["status"])
         self.assertEqual("conduit.ends", FakeConnector.last_execute["operation"])
@@ -355,6 +439,157 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual("token", sent["taskToken"])
         self.assertEqual({"firstId": 42, "secondId": 43, "firstEnd": 1, "secondEnd": 0}, sent["conduit"])
         self.assertNotIn("code", sent)
+
+    def test_integrated_revit_providers_route_exact_tool_names(self):
+        descriptor = Path(self.temp.name, "revit-one.json")
+        instance = json.loads(descriptor.read_text(encoding="utf-8"))
+        instance["capabilities"].extend([
+            "project.create", "project.open", "document.open", "layered_pdf.catalog", "layered_pdf.export",
+        ])
+        descriptor.write_text(json.dumps(instance), encoding="utf-8")
+        expected = {
+            "revit.connector.v1": ("create_project", "open_project"),
+            "bimbridge.document.v1": ("open_document",),
+            "bimbridge.conduit.v1": ("find_open_conduit_ends", "get_conduit_ends", "connect_conduits"),
+            "bimbridge.layered_pdf.v1": ("list_layered_pdf_sheets", "export_layered_pdf"),
+        }
+        providers = MCP.invoke_tool("aec_list_providers", {"probe": True})["providers"]
+        for provider, names in expected.items():
+            self.assertEqual(["ready"], [p["status"] for p in providers if p["id"] == provider])
+            for name in names:
+                for scope in ({}, {"provider": provider}):
+                    with self.subTest(name=name, scope=scope):
+                        result = MCP.invoke_tool("aec_search_provider_tools", {**scope, "query": name, "limit": 1})
+                        self.assertEqual([(provider, name)], [(t["provider"], t["name"]) for t in result["tools"]])
+
+    def test_document_open_retains_current_target_and_task_without_ambiguous_payload(self):
+        descriptor = Path(self.temp.name, "revit-one.json")
+        instance = json.loads(descriptor.read_text(encoding="utf-8"))
+        instance["capabilities"].append("document.open")
+        descriptor.write_text(json.dumps(instance), encoding="utf-8")
+        write = {"provider": "bimbridge.document.v1", "toolName": "open_document",
+                 "arguments": {"instanceId": "revit-one", "path": "C:/Fixtures/another.rvt",
+                               "taskId": "job", "taskToken": "fixture-token"}, "dryRun": False}
+        MCP.invoke_tool("aec_call_provider_write", write)
+        sent = FakeConnector.last_execute
+        self.assertEqual(instance["document"], sent["target"]["document"])
+        self.assertEqual(("job", "fixture-token"), (sent["taskId"], sent["taskToken"]))
+        self.assertEqual({"path": "C:/Fixtures/another.rvt"}, sent["documentOpen"])
+        for key in ("layeredPdf", "project", "familySession", "conduit", "viewCapture"):
+            self.assertIsNone(sent[key])
+        del instance["document"]
+        descriptor.write_text(json.dumps(instance), encoding="utf-8")
+        FakeConnector.last_execute = None
+        with self.assertRaisesRegex(ValueError, "explicit null"):
+            MCP.invoke_tool("aec_call_provider_write", write)
+        self.assertIsNone(FakeConnector.last_execute)
+
+    def test_builtin_open_document_from_home_screen(self):
+        provider = "bimbridge.document.v1"
+        home = {
+            "protocolVersion": 1, "instanceId": "revit-home", "application": "revit", "applicationVersion": "2024",
+            "processId": 4321, "url": f"http://127.0.0.1:{self.http.server_port}", "token": FakeConnector.token,
+            "startedAtUtc": "2026-08-10T00:00:00Z", "document": None,
+            "capabilities": ["document.info", "selection.read", "document.open"],
+        }
+        Path(self.temp.name, "revit-home.json").write_text(json.dumps(home), encoding="utf-8")
+        tools = MCP.invoke_tool("aec_search_provider_tools", {"query": "open document"})
+        self.assertIn(("bimbridge.document.v1", "open_document"), {(t["provider"], t["name"]) for t in tools["tools"]})
+        schema = MCP.invoke_tool("aec_get_provider_tool_schema", {"provider": provider, "toolName": "open_document"})
+        self.assertEqual("write", schema["access"])
+        self.assertEqual({"path", "instanceId"}, set(schema["tool"]["inputSchema"]["required"]))
+        providers = {item["id"]: item for item in MCP.invoke_tool("aec_list_providers", {"probe": True})["providers"]}
+        self.assertEqual("ready", providers[provider]["status"])
+
+        model = Path(self.temp.name, "Model.rvt")
+        model.write_bytes(b"not a real model")
+        write = {"provider": provider, "toolName": "open_document",
+                 "arguments": {"instanceId": "revit-home", "path": str(model)}}
+        FakeConnector.last_execute = None
+        preview = MCP.invoke_tool("aec_call_provider_write", {**write, "dryRun": True})
+        self.assertEqual("previewed", preview["status"])
+        self.assertTrue(preview["result"]["result"]["exists"])
+        self.assertIsNone(preview["result"]["result"]["currentDocument"])
+        self.assertIsNone(FakeConnector.last_execute)
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            MCP.invoke_tool("aec_call_provider_write", {**write, "dryRun": True,
+                            "arguments": {"instanceId": "revit-home", "path": str(model.with_name("Missing.rvt"))}})
+        for bad in ("Model.rvt", "C:\\a\\..\\b.rvt", "\\\\?\\C:\\a.rvt", "C:\\a\\b.rfa", "C:\\a\\b.rvt:x"):
+            with self.subTest(path=bad), self.assertRaisesRegex(ValueError, "absolute drive or UNC path"):
+                MCP.invoke_tool("aec_call_provider_write", {**write, "dryRun": True,
+                                "arguments": {"instanceId": "revit-home", "path": bad}})
+        for invalid in (r"C:\CON.rvt", r"C:\.\test.rvt", r"C:\folder. \a.rvt", r"C:\.rvt",
+                        r"\\server\test.rvt", r"C:\NUL\test.rvt", r"C:\double\\test.rvt"):
+            with self.subTest(path=invalid), self.assertRaisesRegex(ValueError, "absolute drive or UNC"):
+                MCP.invoke_tool("aec_call_provider_write", {
+                    **write, "dryRun": True, "arguments": {**write["arguments"], "path": invalid},
+                })
+        from unittest.mock import patch
+        with patch("aec_runtime.document_tools.os.path.isfile", side_effect=AssertionError("UNC access")):
+            network = MCP.invoke_tool("aec_call_provider_write", {
+                **write, "dryRun": True,
+                "arguments": {**write["arguments"], "path": r"\\server\share\test.rvt"},
+            })
+        self.assertIsNone(network["result"]["result"]["exists"])
+        with self.assertRaisesRegex(ValueError, "detachFromCentral must be a boolean"):
+            MCP.invoke_tool("aec_call_provider_write", {**write, "dryRun": True,
+                            "arguments": {**write["arguments"], "detachFromCentral": "yes"}})
+        with self.assertRaisesRegex(ValueError, "write access"):
+            MCP.invoke_tool("aec_call_provider_read", write)
+        self.assertIsNone(FakeConnector.last_execute)
+
+        result = MCP.invoke_tool("aec_call_provider_write", {**write, "dryRun": False,
+                                 "arguments": {**write["arguments"], "detachFromCentral": False}})
+        self.assertEqual("succeeded", result["status"])
+        sent = FakeConnector.last_execute
+        self.assertEqual("document.open", sent["operation"])
+        self.assertEqual("write", sent["mode"])
+        self.assertEqual("revit-home", sent["target"]["instanceId"])
+        self.assertEqual(4321, sent["target"]["processId"])
+        self.assertIsNone(sent["target"]["document"])
+        self.assertEqual({"path": str(model), "detachFromCentral": False}, sent["documentOpen"])
+        self.assertIsNone(sent["conduit"])
+        self.assertNotIn("code", sent)
+
+    def test_builtin_open_conduit_ends_query(self):
+        provider = "bimbridge.conduit.v1"
+        schema = MCP.invoke_tool("aec_get_provider_tool_schema", {"provider": provider, "toolName": "find_open_conduit_ends"})
+        self.assertEqual("read", schema["access"])
+        self.assertTrue(schema["tool"]["annotations"]["readOnlyHint"])
+        self.assertEqual({"instanceId", "documentTitle"}, set(schema["tool"]["inputSchema"]["required"]))
+
+        arguments = {"instanceId": "revit-one", "documentTitle": "Test", "viewId": 3270784, "labelContains": "Slice",
+                     "minX": 150, "minY": 120.5, "maxX": 190.0, "maxY": 180, "limit": 50}
+        read = {"provider": provider, "toolName": "find_open_conduit_ends", "arguments": arguments}
+        result = MCP.invoke_tool("aec_call_provider_read", read)
+        self.assertEqual("succeeded", result["status"])
+        sent = FakeConnector.last_execute
+        self.assertEqual("conduit.open_ends", sent["operation"])
+        self.assertEqual("read", sent["mode"])
+        self.assertEqual("doc-1", sent["target"]["document"]["id"])
+        self.assertEqual({"viewId": 3270784, "labelContains": "Slice", "minX": 150, "minY": 120.5,
+                          "maxX": 190.0, "maxY": 180, "limit": 50}, sent["conduit"])
+        self.assertNotIn("code", sent)
+
+        FakeConnector.last_execute = None
+        target = {"instanceId": "revit-one", "documentTitle": "Test"}
+        invalid = [
+            ({"minX": 150, "minY": 120}, "minX, minY, maxX and maxY together"),
+            ({"minX": 190, "minY": 120, "maxX": 150, "maxY": 180}, "less than maximums"),
+            ({"minX": float("nan"), "minY": 1, "maxX": 2, "maxY": 3}, "finite number"),
+            ({"minX": True, "minY": 1, "maxX": 2, "maxY": 3}, "finite number"),
+            ({"limit": 0}, "out of range"),
+            ({"limit": 501}, "out of range"),
+            ({"labelContains": " "}, "non-empty string"),
+            ({"labelContains": "a" * 101}, "too long"),
+            ({"firstId": 42}, "Invalid conduit tool arguments"),
+        ]
+        for extra, message in invalid:
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, message):
+                MCP.invoke_tool("aec_call_provider_read", {**read, "arguments": {**target, **extra}})
+        with self.assertRaisesRegex(ValueError, "read access"):
+            MCP.invoke_tool("aec_call_provider_write", {**read, "arguments": target, "dryRun": False})
+        self.assertIsNone(FakeConnector.last_execute)
 
 
 if __name__ == "__main__":

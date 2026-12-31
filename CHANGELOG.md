@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- Added structured Revit project creation and local opening from Home.
+  The active model is checked again on the UI thread before execution.
+- Released the parking project reference after closing a resident family session.
+- Integrated layered PDF sheet discovery and export with rollback of temporary
+  model edits and a separate PDF composer.
+- Added Google Antigravity stdio support for an installed Host or a development checkout.
+- Fixed `open_document` reporting `open_verification_failed` after a successful
+  open: Revit returns a new wrapper object for each document access, so
+  documents are now compared by path.
+
+- Added the `open_document` tool (`bimbridge.document.v1`,
+  `revit.document.open`). It opens and activates an existing `.rvt` file in an
+  exact Revit instance, including from the Home screen. The Runtime and the
+  connector validate the path. A central model must be closed in that session
+  and requires explicit detachment with worksets preserved. Revit dialogs are
+  reported with the outcome of each cancellation attempt and may require user
+  input. The model is never saved.
+
+- Added the read-only `find_open_conduit_ends` tool to the
+  `bimbridge.conduit.v1` provider (`revit.conduit.open_ends`). It lists straight
+  conduits in a view that have an unconnected end, optionally inside a plan
+  region, with endpoint coordinates, outward directions and connection state,
+  plus text notes matching a label. Agents no longer need a user selection or
+  ambient-authority dynamic code to find conduits to connect.
+
+- Added an experimental Claude Code adapter (`adapters/claude-code`): a
+  repository marketplace (`.claude-plugin/marketplace.json`), a plugin with the
+  `bim-bridge` Skill and a relocatable stdio MCP declaration, a read-only status
+  probe, a containment- and hash-checked launcher wrapper, a fallback
+  `claude mcp add` / `.mcp.json` printer for an existing Host.
 - Added an experimental DeepSeek Harness adapter: a thin stdio-MCP projection of
   the installed Host with a read-only status check, a cordis row generator, a
   containment-checked launcher, and bundled-Node discovery that needs no `PATH`

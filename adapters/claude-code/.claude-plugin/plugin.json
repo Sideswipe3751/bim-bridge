@@ -1,0 +1,12 @@
+{
+  "name": "bim-bridge",
+  "version": "2.0.0-alpha.4",
+  "description": "Inspect, model, and verify local Revit and AutoCAD sessions through the installed BIM Bridge Host.",
+  "author": {
+    "name": "BIM Bridge"
+  },
+  "homepage": "https://github.com/Sideswipe3751/bim-bridge",
+  "repository": "https://github.com/Sideswipe3751/bim-bridge",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "keywords": ["bim", "revit", "autocad", "autodesk", "mcp", "claude-code"]
+}

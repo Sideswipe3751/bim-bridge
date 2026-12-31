@@ -86,6 +86,20 @@ Revit, or AutoCAD. The installed Skill runs its bundled read-only status check.
 The WorkBuddy plugin does not install or repair the native Host; when Host work
 is needed it reports the exact state and keeps the separate consent boundary.
 
+## Claude Code
+
+Treat the repository-root `.claude-plugin/marketplace.json` as the Claude Code
+marketplace. In Claude Code:
+
+```text
+/plugin marketplace add Sideswipe3751/bim-bridge
+/plugin install bim-bridge@bim-bridge
+```
+
+Restart Claude Code and start a new session about BIM Bridge. The installed
+Skill probes the existing Host. Stop if it is absent or unhealthy. The Claude
+Code integration does not install, repair, upgrade or sign native components.
+
 ## Kimi Code
 
 Treat the repository-root `kimi.plugin.json` as the Kimi Code plugin entry. In

@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/BimBridge.Host/BimBridge.Host.csproj" />
+    <Compile Include="../../src/BimBridge.Revit/RevitDocumentOpenPolicy.cs" Link="RevitDocumentOpenPolicy.cs" />
+    <Compile Include="../../src/BimBridge.Revit/RevitProjectPaths.cs" Link="RevitProjectPaths.cs" />
   </ItemGroup>
   <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
     <Reference Include="System.Net.Http" />

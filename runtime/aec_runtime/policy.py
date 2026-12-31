@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .capabilities import CapabilityDefinition, RoutePlan
+from .project_tools import is_home_target
 
 
 class PolicyError(RuntimeError):
@@ -80,7 +81,9 @@ class PolicyEngine:
         ):
             status, reasons = "denied", ["untrusted_provider_write_denied"]
         if status == "allowed" and request.get("intent") == "write":
-            required = ("application", "release", "apiVariant", "instanceId", "processId", "document")
+            required = ("application", "release", "apiVariant", "instanceId", "processId")
+            if not isinstance(target, dict) or not is_home_target(capability.capability_id, target):
+                required += ("document",)
             if not compatibility_v1 and (not isinstance(target, dict) or any(
                 target.get(key) is None or target.get(key) == "" for key in required
             )):

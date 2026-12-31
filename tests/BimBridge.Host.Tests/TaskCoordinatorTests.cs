@@ -12,6 +12,7 @@ public static class TaskCoordinatorTests
     private sealed class TaskExecutor : IConnectorExecutor
     {
         public string? Title = "DisposableTaskTest";
+        public bool Home;
         public bool Delay;
         public ConnectorRequest? Pending;
         public ConnectorRequestKind LastKind;
@@ -20,15 +21,15 @@ public static class TaskCoordinatorTests
         {
             InstanceId = "task-http-test", Application = "revit", ApplicationVersion = "2024",
             ProcessId = Process.GetCurrentProcess().Id,
-            Document = Title == null ? null : new DocumentDescriptor
+            Document = Home || Title == null ? null : new DocumentDescriptor
                 { Id = "task-doc", Title = Title, Path = "C:/private/model.rvt" },
-            Capabilities = new List<string> { "code.read", "code.write", "selection.read", "family.session" }
+            Capabilities = new List<string> { "code.read", "code.write", "selection.read", "family.session", "project.create", "project.open" }
         };
         public void Submit(ConnectorRequest request)
         {
             LastKind = request.Kind;
             LastRequest = request;
-            string? mismatch = ConnectorTargetGuard.Validate(request.ExpectedTarget, GetCachedInfo());
+            string? mismatch = ConnectorTargetGuard.Validate(request.ExpectedTarget, GetCachedInfo(), request.Operation);
             if (mismatch != null)
             {
                 request.Complete(new ConnectorCompletion { Status = ConnectorRequestStatus.Rejected, ErrorType = mismatch });
@@ -67,6 +68,28 @@ public static class TaskCoordinatorTests
                 object? requestTarget = null, string owner = "test-agent")
                 => await Post(new { mode = action == "status" ? "read" : "write", operation = "task.control", target = requestTarget ?? target,
                     taskControl = new { action, taskId = id, token, name = "HTTP family task", owner, leaseSeconds = 120 } });
+            var home = new { target.application, target.release, target.apiVariant, target.instanceId,
+                target.processId, document = (object?)null };
+            var unspecified = new { target.application, target.release, target.apiVariant, target.instanceId, target.processId };
+            var project = new { path = @"C:\test\blank.rvt" };
+            var create = new { mode = "write", operation = "project.create", target = home, project };
+            Check((await Post(create)).Code == 409, "Home precondition accepted with active document");
+            executor.Home = true;
+            Check((await Post(new { mode = "write", operation = "project.open", target, project })).Code == 409, "missing expected document was accepted");
+            Check((await Post(new { mode = "write", operation = "project.open", target = unspecified, project })).Code == 400, "omitted document treated as Home");
+            Check((await Post(new { mode = "read", operation = "project.open", target = home, project })).Code == 400, "read-only project mutation accepted");
+            Check((await Post(new { mode = "write", operation = "project.open", target = home, project, code = "unexpected" })).Code == 400, "code mixed with project operation");
+            Check((await Post(new { mode = "write", operation = "project.create", target = home,
+                project = new { project.path, unitSystem = "metric", templatePath = @"C:\test\empty.rte" } })).Code == 400, "ambiguous template and units");
+            Check((await Post(create)).Code == 202 && executor.LastRequest?.Project?.Path == project.path &&
+                executor.LastRequest.Code == "" && executor.LastRequest.Snapshot().Status == "succeeded", "create from Home failed");
+            var before = executor.LastRequest!.ExpectedTarget;
+            Check(ConnectorTargetGuard.Validate(before, executor.GetCachedInfo()) == "document_missing", "Home enabled ordinary code");
+            Check((await Post(new { mode = "write", operation = "project.open", target = home, project })).Code == 202 &&
+                executor.LastRequest!.Operation == "project.open", "open from Home failed");
+            executor.Home = false;
+            Check(ConnectorTargetGuard.Validate(before, executor.GetCachedInfo(), "project.open") == "document_changed",
+                "UI target changed after admission");
             var submitted = await Control("submit");
             Check(submitted.Code == 200, "HTTP submit failed");
             string id = submitted.Body.GetProperty("task").GetProperty("taskId").GetString()!;
@@ -74,6 +97,9 @@ public static class TaskCoordinatorTests
             Check((await Control("poll", id, token)).Body.GetProperty("status").GetString() == "active", "HTTP poll failed");
             Check((await Control("renew", id, token)).Code == 200, "HTTP renew failed");
             var familyOptions = new { action = "begin", jobId = "cab01", documentName = "Family", templatePath = "C:/test.rft" };
+            Check((await Post(new { mode = "write", operation = "project.open", target, project })).Code == 429, "project switch bypassed task");
+            Check((await Post(new { mode = "write", operation = "project.open", target, project, taskId = id, taskToken = token })).Code == 202,
+                "owned project operation was refused");
             Check((await Post(new { mode = "write", operation = "family.session", target, familySession = familyOptions })).Code == 400,
                 "family lifecycle accepted missing ownership");
             Check((await Post(new { mode = "read", operation = "family.session", target, taskId = id, taskToken = token, familySession = familyOptions })).Code == 400,

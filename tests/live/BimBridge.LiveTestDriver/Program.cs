@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 
 namespace BimBridge.LiveTestDriver;
 
-internal static class Program
+internal static partial class Program
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -50,6 +50,7 @@ internal static class Program
                 certificationRoot = options.CertificationRoot,
                 runDirectory = options.RunDirectory,
                 templatePath = options.TemplatePath,
+                createThroughProvider = options.IntegratedFamilyTemplate != null,
                 documentPath
             });
 
@@ -62,15 +63,20 @@ internal static class Program
             report.ProcessId = revit.Id;
             await WriteReportAsync(reportPath, report);
 
+            if (options.IntegratedFamilyTemplate != null)
+                await CreateFromHomeAsync(mcp, revit, report, options, documentPath);
             var ready = await WaitForBootstrapAsync(options, revit);
             report.RevitBuild = ready.GetProperty("versionBuild").GetString();
             report.DocumentTitle = ready.GetProperty("documentTitle").GetString();
             report.DocumentPath = ready.GetProperty("documentPath").GetString();
             Require(ready.GetProperty("token").GetString() == options.Token, "Bootstrap token mismatch.");
+            Require(ready.GetProperty("runId").GetString() == options.RunId &&
+                ready.GetProperty("stage").GetString() == "ready", "Unexpected bootstrap event.");
             Require(ready.GetProperty("version").GetString() == options.Version, "Bootstrap version mismatch.");
             Require(ready.GetProperty("processId").GetInt32() == revit.Id, "Bootstrap process ID mismatch.");
             Require(PathsEqual(report.DocumentPath, documentPath), "Bootstrap activated an unexpected document.");
-            AddCheck(report, "bootstrap", true, "Disposable project was created and activated by the exact Revit process.", ready);
+            AddCheck(report, "bootstrap", true, "Disposable project was created and activated by the exact Revit process.",
+                JsonSerializer.SerializeToElement(new { report.RunId, report.RevitBuild, report.ProcessId, report.DocumentTitle }));
 
             var instance = await WaitForInstanceAsync(mcp, options, revit.Id);
             var instanceId = instance.GetProperty("instanceId").GetString()
@@ -134,6 +140,14 @@ internal static class Program
             Require(!string.IsNullOrWhiteSpace(capturePath) && File.Exists(capturePath), "Structured view capture did not create a PNG.");
             Require(string.Equals(Path.GetExtension(capturePath), ".png", StringComparison.OrdinalIgnoreCase), "Structured view capture did not return PNG output.");
             AddCheck(report, "view_capture", true, "The built-in structured capture capability exported the active Revit view.", capture);
+
+            await VerifyProjectProvidersAsync(mcp, report, options, instanceId, documentPath);
+            if (options.IntegratedFamilyTemplate != null)
+            {
+                await VerifyTaskAndFamilyAsync(mcp, report, options, instanceId, documentPath);
+                await VerifyConduitsAsync(mcp, target, report, options);
+            }
+            await VerifyLayeredPdfAsync(mcp, target, report, options);
 
             var successMarker = "BIM_BRIDGE_LIVE_SUCCESS_" + options.RunId;
             var write = await ExecuteAsync(mcp, "aec_execute_write", target,
@@ -233,21 +247,28 @@ internal static class Program
         {
             UseShellExecute = false,
             WorkingDirectory = Path.GetDirectoryName(options.RevitExecutable)!,
-            Arguments = "/nosplash"
+            // Keep Autodesk startup messages visible during attended integration checks.
+            Arguments = options.IntegratedFamilyTemplate == null ? "/nosplash" : ""
         };
         start.Environment["BIM_BRIDGE_REVIT_LIVE_TEST_REQUEST"] = requestPath;
+        start.Environment["BIM_BRIDGE_FAMILY_WORKSPACE"] = Path.Combine(options.RunDirectory, "families");
         return Process.Start(start) ?? throw new InvalidOperationException("Unable to start Revit.");
     }
 
-    private static async Task<JsonElement> WaitForBootstrapAsync(DriverOptions options, Process revit)
+    private static async Task<JsonElement> WaitForBootstrapAsync(DriverOptions options, Process revit, string fileName = "ready.json")
     {
-        var readyPath = Path.Combine(options.RunDirectory, "ready.json");
+        var readyPath = Path.Combine(options.RunDirectory, fileName);
         var failedPath = Path.Combine(options.RunDirectory, "failed.json");
         var deadline = DateTime.UtcNow + options.Timeout;
         while (DateTime.UtcNow < deadline)
         {
             if (File.Exists(failedPath))
-                throw new InvalidOperationException("Revit bootstrap failed: " + await File.ReadAllTextAsync(failedPath));
+            {
+                using var failure = JsonDocument.Parse(await File.ReadAllTextAsync(failedPath));
+                var entry = failure.RootElement;
+                var detail = entry.TryGetProperty("message", out var message) ? message.GetString() : "Unknown error";
+                throw new InvalidOperationException("Revit bootstrap failed: " + detail);
+            }
             if (File.Exists(readyPath)) return JsonDocument.Parse(await File.ReadAllTextAsync(readyPath)).RootElement.Clone();
             if (revit.HasExited) throw new InvalidOperationException($"Revit exited before bootstrap readiness (exit code {revit.ExitCode}).");
             await Task.Delay(500);
@@ -266,6 +287,95 @@ internal static class Program
             await Task.Delay(500);
         }
         throw new TimeoutException("Timed out waiting for the exact Revit connector instance.");
+    }
+
+    private static async Task VerifyProjectProvidersAsync(McpClient mcp, LiveReport report,
+        DriverOptions options, string instanceId, string documentPath)
+    {
+        // Use only the exact disposable file created by this run's bootstrap.
+        // Exercising the already-active route must leave the fixture in place.
+        foreach (var (provider, toolName) in new[]
+        {
+            ("revit.connector.v1", "open_project"),
+            ("bimbridge.document.v1", "open_document")
+        })
+        {
+            var arguments = new { instanceId, path = documentPath };
+            var preview = await mcp.CallToolAsync("aec_call_provider_write",
+                new { provider, toolName, arguments, dryRun = true }, false, options.Timeout);
+            Require(preview.GetProperty("status").GetString() == "previewed" &&
+                !preview.GetProperty("willExecute").GetBoolean(), toolName + " preview did not remain read-only.");
+            var response = await mcp.CallToolAsync("aec_call_provider_write",
+                new { provider, toolName, arguments, dryRun = false }, false, options.Timeout);
+            Require(response.GetProperty("status").GetString() == "succeeded", toolName + " failed.");
+            var result = response.GetProperty("result").GetProperty("result");
+            Require(PathsEqual(result.GetProperty("document").GetProperty("path").GetString(), documentPath),
+                toolName + " returned the wrong document.");
+            Require(toolName == "open_project"
+                    ? result.GetProperty("active").GetBoolean() && !result.GetProperty("created").GetBoolean()
+                    : result.GetProperty("alreadyActive").GetBoolean() && !result.GetProperty("detached").GetBoolean(),
+                toolName + " did not preserve the active disposable file.");
+            AddCheck(report, toolName, true, "Preview and already-active path verified on the disposable project.", response);
+        }
+
+        var ends = await mcp.CallToolAsync("aec_call_provider_read", new
+        {
+            provider = "bimbridge.conduit.v1",
+            toolName = "find_open_conduit_ends",
+            arguments = new { instanceId, documentTitle = report.DocumentTitle, limit = 1 }
+        }, false, options.Timeout);
+        Require(ends.GetProperty("status").GetString() == "succeeded" && ends.GetProperty("access").GetString() == "read",
+            "Open conduit end discovery failed.");
+        var data = ends.GetProperty("result").GetProperty("result");
+        var count = data.GetProperty("conduits").GetArrayLength();
+        var matched = data.GetProperty("matchedCount").GetInt32();
+        Require(count == Math.Min(1, matched) && count == data.GetProperty("returnedCount").GetInt32() &&
+            data.GetProperty("truncated").GetBoolean() == (matched > count),
+            "Conduit query returned inconsistent counts or exceeded its limit.");
+        AddCheck(report, "conduit_open_ends", true, "Bounded conduit discovery ran in the active view.", ends);
+    }
+
+    private static async Task VerifyLayeredPdfAsync(McpClient mcp, Dictionary<string, object?> target,
+        LiveReport report, DriverOptions options)
+    {
+        var fixture = await ExecuteAsync(mcp, "aec_execute_write", target, "Create disposable layered PDF sheets",
+            "var type = new FilteredElementCollector(doc).OfClass(typeof(ViewFamilyType)).Cast<ViewFamilyType>().First(v => v.ViewFamily == ViewFamily.Drafting); " +
+            "var titleBlock = new FilteredElementCollector(doc).OfCategory(BuiltInCategory.OST_TitleBlocks).WhereElementIsElementType().FirstOrDefault(); " +
+            "var sheets = new List<long>(); var views = new List<long>(); var viewports = new List<long>(); " +
+            "for (int i=0; i<2; i++) { var view = ViewDrafting.Create(doc,type.Id); view.Name=\"BIM Bridge PDF test \"+i; view.Scale=1; " +
+            "doc.Create.NewDetailCurve(view, Line.CreateBound(new XYZ(0,0,0),new XYZ(1,i==0?0:1,0))); " +
+            "var sheet=ViewSheet.Create(doc,titleBlock==null?ElementId.InvalidElementId:titleBlock.Id); sheet.SheetNumber=\"BB-PDF-\"+i; " +
+            "doc.Regenerate(); var o=sheet.Outline; var vp=Viewport.Create(doc,sheet.Id,view.Id,new XYZ((o.Min.U+o.Max.U)/2,(o.Min.V+o.Max.V)/2,0)); " +
+            "sheets.Add(sheet.Id.Value); views.Add(view.Id.Value); viewports.Add(vp.Id.Value); } return new { sheets, views, viewports };",
+            false, options.Timeout);
+        Require(fixture.GetProperty("status").GetString()=="succeeded", "PDF fixture creation failed");
+        var ids=fixture.GetProperty("result").GetProperty("sheets").EnumerateArray().Select(x=>x.GetInt64()).ToArray();
+        var catalog = await mcp.CallToolAsync("aec_call_provider_read", new { provider="bimbridge.layered_pdf.v1",
+            toolName="list_layered_pdf_sheets", arguments=new { instanceId=target["instanceId"], documentTitle=target["documentTitle"] } }, false, options.Timeout);
+        Require(catalog.GetProperty("status").GetString()=="succeeded", "Layered PDF catalog failed");
+        AddCheck(report,"layered_pdf_catalog",true,"Printable fixture sheets and PDF presets discovered through MCP.",catalog);
+        var exportArgs=new { instanceId=target["instanceId"], documentTitle=target["documentTitle"], baseSheetId=ids[0], sheetIds=ids, fileStem="live-layered-pdf" };
+        var preview=await mcp.CallToolAsync("aec_call_provider_write",new {provider="bimbridge.layered_pdf.v1",toolName="export_layered_pdf", arguments=exportArgs,dryRun=true,timeoutSeconds=300},false,options.Timeout);
+        Require(preview.GetProperty("status").GetString()=="previewed","Layered PDF preview failed");
+        var export=await mcp.CallToolAsync("aec_call_provider_write",new {provider="bimbridge.layered_pdf.v1",toolName="export_layered_pdf",arguments=exportArgs,dryRun=false,timeoutSeconds=300},false,options.Timeout);
+        Require(export.GetProperty("status").GetString()=="succeeded","Layered PDF export failed: "+export);
+        var output=export.GetProperty("result").GetProperty("result");
+        Require(output.GetProperty("modelRestored").GetBoolean(),"Layered PDF did not restore model");
+        Require(output.GetProperty("viewportLayerCount").GetInt32()==2 && output.GetProperty("pageCount").GetInt32()==1,"PDF output has wrong page/layer counts");
+        var pdfPath=output.GetProperty("path").GetString()!;
+        Require(File.Exists(pdfPath),"Layered PDF file is missing");
+        File.Copy(pdfPath,Path.Combine(options.RunDirectory,"layered.pdf"));
+        AddCheck(report,"layered_pdf_export",true,"Two native viewport exports composed into one PDF page with switchable layers.",export);
+        var readback=await ExecuteAsync(mcp,"aec_execute_read",target,"Verify original PDF viewport placements",
+            "return new long[]{"+string.Join(",",ids)+"}.Select(id=>{var s=(ViewSheet)doc.GetElement(new ElementId(id));return new {sheetId=id,viewports=s.GetAllViewports().Select(v=>v.Value).ToList()};}).ToList();",false,options.Timeout);
+        var actual=readback.GetProperty("result").EnumerateArray().SelectMany(s=>s.GetProperty("viewports").EnumerateArray().Select(v=>v.GetInt64())).OrderBy(x=>x).ToArray();
+        var expected=fixture.GetProperty("result").GetProperty("viewports").EnumerateArray().Select(v=>v.GetInt64()).OrderBy(x=>x).ToArray();
+        Require(actual.SequenceEqual(expected),"Temporary viewport isolation changed placement IDs");
+        AddCheck(report,"layered_pdf_rollback",true,"Exact original viewport IDs remained after every temporary isolation transaction.",readback);
+        var deleteIds=ids.Concat(fixture.GetProperty("result").GetProperty("views").EnumerateArray().Select(v=>v.GetInt64())).ToArray();
+        var cleanup=await ExecuteAsync(mcp,"aec_execute_write",target,"Remove disposable PDF fixture",
+            "foreach(var id in new long[]{"+string.Join(",",deleteIds)+"}) {var element=doc.GetElement(new ElementId(id));if(element!=null)doc.Delete(element.Id);} return true;",false,options.Timeout);
+        Require(cleanup.GetProperty("status").GetString()=="succeeded","PDF fixture cleanup failed");
     }
 
     private static async Task<JsonElement> ExecuteAsync(McpClient mcp, string tool, Dictionary<string, object?> target,
@@ -305,6 +415,10 @@ internal static class Program
         ValidatePathBoundary(options);
         Require(File.Exists(options.RevitExecutable), "Revit executable does not exist.");
         Require(File.Exists(options.TemplatePath), "Revit project template does not exist.");
+        if (options.IntegratedFamilyTemplate != null)
+            Require(File.Exists(options.IntegratedFamilyTemplate) &&
+                Path.GetExtension(options.IntegratedFamilyTemplate).Equals(".rft", StringComparison.OrdinalIgnoreCase),
+                "Integrated checks require a generic model RFT.");
         Require(File.Exists(options.AdapterAssembly), "Adapter assembly does not exist.");
         Require(File.Exists(options.BootstrapAssembly), "Bootstrap assembly does not exist.");
         Require(File.Exists(options.McpServer), "MCP server does not exist.");
@@ -461,6 +575,7 @@ internal sealed class DriverOptions
     public required string RuntimeFamily { get; init; }
     public required string RevitExecutable { get; init; }
     public required string TemplatePath { get; init; }
+    public string? IntegratedFamilyTemplate { get; init; }
     public required string AdapterAssembly { get; init; }
     public required string BootstrapAssembly { get; init; }
     public required string McpServer { get; init; }
@@ -488,6 +603,8 @@ internal sealed class DriverOptions
             RuntimeFamily = Required("runtime-family"),
             RevitExecutable = Path.GetFullPath(Required("revit-exe")),
             TemplatePath = Path.GetFullPath(Required("template")),
+            IntegratedFamilyTemplate = values.TryGetValue("integrated-family-template", out var rft)
+                ? Path.GetFullPath(rft) : null,
             AdapterAssembly = Path.GetFullPath(Required("adapter-assembly")),
             BootstrapAssembly = Path.GetFullPath(Required("bootstrap-assembly")),
             McpServer = Path.GetFullPath(Required("mcp-server")),

@@ -15,6 +15,7 @@ internal sealed class RevitFamilySessionService
     private Document? _parking;
     private string? _parkingPath;
     private Session? _session;
+    public bool HasSession => _session != null;
     public string Stage { get; private set; } = "validate";
     public List<string> Warnings { get; } = new List<string>();
     private sealed class Session
@@ -26,6 +27,21 @@ internal sealed class RevitFamilySessionService
     }
 
     public object Execute(UIApplication app, ConnectorRequest request, Action refresh)
+    {
+        // Keep the parking document only while its family session is live. A
+        // subsequent project in the same process must bind its own document.
+        try { return ExecuteAction(app, request, refresh); }
+        finally
+        {
+            if (_session == null)
+            {
+                _parking = null;
+                _parkingPath = null;
+            }
+        }
+    }
+
+    private object ExecuteAction(UIApplication app, ConnectorRequest request, Action refresh)
     {
         Stage = "validate";
         Warnings.Clear();
@@ -88,11 +104,6 @@ internal sealed class RevitFamilySessionService
         if (_session != null) throw new InvalidOperationException("family_session_already_open");
         if (active.IsFamilyDocument || active.IsReadOnly || string.IsNullOrEmpty(active.PathName) || !File.Exists(active.PathName))
             throw new InvalidOperationException("family_saved_parking_required");
-        if (_parking != null)
-        {
-            AssertParking(app);
-            if (!MatchesOwnedDocument(app, _parking, active, _parkingPath)) throw new InvalidOperationException("family_parking_changed");
-        }
         var template = options.TemplatePath;
         if (string.IsNullOrWhiteSpace(template) || !Path.IsPathRooted(template) ||
             !string.Equals(Path.GetExtension(template), ".rft", StringComparison.OrdinalIgnoreCase) || !File.Exists(template))
@@ -107,7 +118,8 @@ internal sealed class RevitFamilySessionService
         FamilySessionPaths.AssertNoLinks(directory);
         using (new FileStream(Path.Combine(directory, ".session-reserved"), FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
         // Parking identity is registered only after every input and output boundary validates.
-        if (_parking == null) { _parking = active; _parkingPath = Path.GetFullPath(active.PathName); }
+        _parking = active;
+        _parkingPath = Path.GetFullPath(active.PathName);
         AssertParking(app);
         Stage = "create_family";
         var family = app.Application.NewFamilyDocument(template);

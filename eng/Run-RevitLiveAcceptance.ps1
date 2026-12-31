@@ -6,6 +6,7 @@ param(
     [string]$Configuration = 'Release',
     [int]$TimeoutSeconds = 600,
     [string]$TemplatePath,
+    [string]$IntegratedFamilyTemplate,
     [switch]$BuildOnly,
     [switch]$AllowUnsigned,
     [switch]$TemporarilyDisableConflictingManifests,
@@ -281,6 +282,9 @@ try {
         '--token', $token,
         '--timeout-seconds', [string]$TimeoutSeconds
     )
+    if ($IntegratedFamilyTemplate) {
+        $driverArguments += @('--integrated-family-template', [IO.Path]::GetFullPath($IntegratedFamilyTemplate))
+    }
     & dotnet @driverArguments
     $driverExitCode = $LASTEXITCODE
     if (Test-Path -LiteralPath $reportPath) { Get-Content -LiteralPath $reportPath -Raw }

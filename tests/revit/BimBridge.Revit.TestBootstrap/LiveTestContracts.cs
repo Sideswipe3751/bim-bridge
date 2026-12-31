@@ -16,6 +16,7 @@ internal sealed class LiveTestRequest
     [DataMember(Name = "certificationRoot", IsRequired = true)] public string CertificationRoot { get; set; } = "";
     [DataMember(Name = "runDirectory", IsRequired = true)] public string RunDirectory { get; set; } = "";
     [DataMember(Name = "templatePath", IsRequired = true)] public string TemplatePath { get; set; } = "";
+    [DataMember(Name = "createThroughProvider")] public bool CreateThroughProvider { get; set; }
     [DataMember(Name = "documentPath", IsRequired = true)] public string DocumentPath { get; set; } = "";
 }
 

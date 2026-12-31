@@ -35,10 +35,30 @@ class JobsTests(unittest.TestCase):
  def scheduler(self,backend=None,ids=None,**kw):return JobScheduler(self.store,backend or FakeBackend(),['one','two'] if ids is None else ids,**kw)
  def test_two_workers_fifo_claims_and_no_per_instance_interleave(self):
   for i in range(8):self.store.submit(package('j'+str(i)))
-  backend=FakeBackend(delay=.01);result=self.scheduler(backend).run()
+  # Observe the actual ready -> running transitions while the JobStore write
+  # lock is held. A different instance may reach its backend first after unlock.
+  claims=[]
+  persist=self.store._write
+  previous={f'j{i}':'ready' for i in range(8)}
+  def record_claims(state):
+   persist(state)
+   for name,row in state['jobs'].items():
+    if previous[name]=='ready' and row['status']=='running':
+     claims.append((row['instanceId'],name))
+    previous[name]=row['status']
+  self.store._write=record_claims
+  backend=FakeBackend(delay=.01)
+  result=self.scheduler(backend).run()
   self.assertEqual(backend.max_active,2)
   self.assertTrue(all(j['status']=='awaiting_review'for j in result['jobs'].values()))
-  starts=[c[2]for c in backend.calls if c[0]=='acquire'];self.assertEqual(starts,['j'+str(i)for i in range(8)])
+  self.assertEqual([name for _,name in claims],[f'j{i}' for i in range(8)])
+  self.assertEqual({worker for worker,_ in claims},{'one','two'})
+  for worker in ('one','two'):
+   # Every worker must acquire and finish its own assigned jobs serially.
+   assigned=[name for instance,name in claims if instance==worker]
+   actual=[(phase,name) for phase,instance,name in backend.calls if instance==worker]
+   expected=[(phase,name) for name in assigned for phase in ('acquire',*STAGES)]
+   self.assertEqual(actual,expected)
   for name in result['jobs']:
    phases=[c[0]for c in backend.calls if c[2]==name];self.assertEqual(phases,['acquire',*STAGES])
   self.assertNotIn('private-token',(Path(self.temp.name)/'state.json').read_text())

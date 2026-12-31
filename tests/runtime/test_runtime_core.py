@@ -84,6 +84,103 @@ class RuntimeCoreTests(unittest.TestCase):
         with self.assertRaisesRegex(CapabilityError, "exact target"):
             runtime.prepare(value)
 
+    def test_project_home_is_explicit_and_approval_binds_the_path(self) -> None:
+        runtime = BimBridgeRuntime(audit=AuditTrail())
+        value = authenticated_request(runtime)
+        value.update(capabilityId="revit.project.create", arguments={"path": "C:/demo/new.rvt"}, dryRun=True)
+        value["target"]["document"] = None
+        instance = {
+            "application": "revit", "applicationVersion": "2027", "apiVariant": "27.2.0.39",
+            "instanceId": "revit-2027-1234", "processId": 1234, "document": None,
+            "capabilities": ["project.create", "project.open"],
+        }
+        with patch("aec_runtime.hosts.load_instances", return_value=([instance], [])), patch(
+            "aec_runtime.hosts.connector_request", return_value={"status": "succeeded", "result": {"active": True}}
+        ) as transport:
+            with patch("aec_runtime.service.connector_request") as verify:
+                preview = runtime.execute({
+                    **value,
+                    "verification": {"checks": [{"id": "check", "capabilityId": "revit.document.info"}]},
+                })
+                verify.assert_not_called()
+            self.assertFalse(preview["output"]["executed"])
+            self.assertIsNone(preview["output"]["document"])
+            self.assertEqual("not_applicable", preview["transaction"]["status"])
+            value["dryRun"] = False
+            self.assertEqual("rejected", runtime.execute(value)["status"])
+            _, challenge = runtime.prepare(value, host_capabilities=instance["capabilities"])
+            self.assertEqual("approval_required", challenge["status"])
+            value["approvalGrant"] = runtime.issue_approval(value, challenge, issued_by="test")
+            changed = {**value, "arguments": {"path": "C:/other.rvt"}}
+            self.assertEqual("rejected", runtime.execute(changed)["status"])
+            transport.assert_not_called()
+            actual = runtime.execute(value)
+            self.assertEqual("succeeded", actual["status"])
+            self.assertEqual("not_applicable", actual["transaction"]["status"])
+            self.assertFalse(actual["transaction"]["rolledBack"])
+            transport.assert_called_once()
+            self.assertIsNone(transport.call_args.args[3]["target"]["document"])
+            self.assertEqual("rejected", runtime.execute(value)["status"])
+            transport.assert_called_once()
+
+    def test_document_open_requires_exact_home_and_single_use_approval(self) -> None:
+        runtime = BimBridgeRuntime(audit=AuditTrail())
+        request = authenticated_request(runtime)
+        request.update(capabilityId="revit.document.open", arguments={"path": "C:/demo/one.rvt"}, dryRun=True)
+        request["target"]["document"] = None
+        state = {
+            "application": "revit", "applicationVersion": "2027", "apiVariant": "27.2.0.39",
+            "instanceId": "revit-2027-1234", "processId": 1234, "document": None,
+            "capabilities": ["document.open"],
+        }
+        with patch("aec_runtime.hosts.load_instances", return_value=([state], [])), patch(
+            "aec_runtime.document_tools.os.path.isfile", return_value=True
+        ), patch("aec_runtime.hosts.connector_request", return_value={
+            "status": "succeeded", "result": {"opened": True}
+        }) as transport:
+            preview = runtime.execute(request)
+            self.assertEqual("succeeded", preview["status"])
+            self.assertFalse(preview["output"]["executed"])
+            self.assertEqual("not_applicable", preview["transaction"]["status"])
+            request["dryRun"] = False
+            _, decision = runtime.prepare(request, host_capabilities=state["capabilities"])
+            self.assertEqual("approval_required", decision["status"])
+            request["approvalGrant"] = runtime.issue_approval(request, decision, issued_by="test")
+            changed = {**request, "arguments": {**request["arguments"], "detachFromCentral": True}}
+            self.assertEqual("rejected", runtime.execute(changed)["status"])
+            transport.assert_not_called()
+            result = runtime.execute(request)
+            self.assertEqual("succeeded", result["status"])
+            self.assertEqual("not_applicable", result["transaction"]["status"])
+            self.assertIsNone(transport.call_args.args[3]["target"]["document"])
+            self.assertEqual("rejected", runtime.execute(request)["status"])
+            transport.assert_called_once()
+
+    def test_only_project_tools_accept_an_exact_revit_home_target(self) -> None:
+        runtime = BimBridgeRuntime(audit=AuditTrail())
+        value = authenticated_request(runtime)
+        value["target"]["document"] = None
+        with self.assertRaisesRegex(CapabilityError, "exact target"):
+            runtime.prepare(value)
+        value.update(capabilityId="revit.project.open", arguments={"path": "C:/demo/test.rvt"}, dryRun=True)
+        instance = {
+            "application": "revit", "applicationVersion": "2027", "apiVariant": "27.2.0.39",
+            "instanceId": "revit-2027-1234", "processId": 1234, "capabilities": ["project.open"],
+        }
+        with patch("aec_runtime.hosts.load_instances", return_value=([instance], [])), patch(
+            "aec_runtime.hosts.connector_request"
+        ) as transport:
+            self.assertEqual("rejected", runtime.execute(value)["status"])  # Missing descriptor field.
+            instance["document"] = {"id": "other", "title": "unexpected"}
+            self.assertEqual("rejected", runtime.execute(value)["status"])  # No longer at Home.
+            instance["document"] = None
+            instance["apiVariant"] = "another-build"
+            self.assertEqual("rejected", runtime.execute(value)["status"])
+            instance["apiVariant"] = "27.2.0.39"
+            del value["target"]["document"]
+            self.assertEqual("rejected", runtime.execute(value)["status"])
+            transport.assert_not_called()
+
     def test_unknown_provider_cannot_execute_a_v2_write(self) -> None:
         runtime = BimBridgeRuntime()
         candidates = (

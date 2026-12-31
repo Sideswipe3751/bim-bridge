@@ -54,7 +54,6 @@ internal sealed class RevitConnectorExecutor : IConnectorExecutor, IExternalEven
 
     public void Execute(UIApplication application)
     {
-        RefreshCachedInfo(application);
         while (_queue.TryDequeue(out var request))
         {
             if (request.IsTerminal) continue;
@@ -69,7 +68,9 @@ internal sealed class RevitConnectorExecutor : IConnectorExecutor, IExternalEven
                 AuditLog.TryWrite(GetCachedInfo(), request.Snapshot());
                 continue;
             }
-            var targetError = ConnectorTargetGuard.Validate(request.ExpectedTarget, GetCachedInfo());
+            // A previous request in the same drain may have switched documents.
+            RefreshCachedInfo(application);
+            var targetError = ConnectorTargetGuard.Validate(request.ExpectedTarget, GetCachedInfo(), request.Operation);
             if (targetError != null)
             {
                 request.Complete(new ConnectorCompletion
@@ -86,10 +87,17 @@ internal sealed class RevitConnectorExecutor : IConnectorExecutor, IExternalEven
             {
                 if (request.Kind == ConnectorRequestKind.Selection)
                     ExecuteSelection(application, request);
+                else if (request.Operation == "layered_pdf.catalog" || request.Operation == "layered_pdf.export")
+                    ExecuteLayeredPdf(application, request);
                 else if (request.Operation == "view.capture")
                     ExecuteViewCapture(application, request);
                 else if (request.Operation == "family.session")
                     ExecuteFamilySession(application, request);
+                else if (ConnectorProjectOptions.IsProjectOperation(request.Operation))
+                    request.Complete(RevitProjectService.Execute(application, request, _familySessions.HasSession,
+                        () => RefreshActiveDocument(application)));
+                else if (request.Operation == "document.open")
+                    ExecuteDocumentOpen(application, request);
                 else
                     ExecuteModelRequest(application, request);
             }
@@ -102,15 +110,21 @@ internal sealed class RevitConnectorExecutor : IConnectorExecutor, IExternalEven
                 AuditLog.TryWrite(GetCachedInfo(), request.Snapshot());
             }
         }
-        RefreshCachedInfo(application);
-        _server?.RefreshDescriptor();
+        RefreshActiveDocument(application);
     }
 
     public string GetName() => "BIM Bridge Revit Connector";
 
+    private DocumentDescriptor? RefreshActiveDocument(UIApplication application)
+    {
+        RefreshCachedInfo(application);
+        _server?.RefreshDescriptor();
+        return GetCachedInfo().Document;
+    }
+
     private void ExecuteFamilySession(UIApplication application, ConnectorRequest request)
     {
-        Action refresh = () => { RefreshCachedInfo(application); _server?.RefreshDescriptor(); };
+        Action refresh = () => RefreshActiveDocument(application);
         try
         {
             var result = _familySessions.Execute(application, request, refresh);
@@ -127,6 +141,28 @@ internal sealed class RevitConnectorExecutor : IConnectorExecutor, IExternalEven
                 Warnings = _familySessions.Warnings.ToList(),
                 Result = new { document = GetCachedInfo().Document, action = request.FamilySession?.Action,
                     jobId = request.FamilySession?.JobId, atomic = false, lifecycle = _familySessions.FailureState() }
+            });
+        }
+    }
+
+    private void ExecuteDocumentOpen(UIApplication application, ConnectorRequest request)
+    {
+        Action refresh = () => { RefreshCachedInfo(application); _server?.RefreshDescriptor(); };
+        try
+        {
+            if (_familySessions.HasSession || application.ActiveUIDocument?.Document.IsModifiable == true)
+                throw new RevitDocumentOpenException("document_busy", "End the active family session or transaction before opening a document");
+            var result = RevitDocumentOpenService.Open(application, request, refresh, () => GetCachedInfo().Document);
+            request.Complete(new ConnectorCompletion { Status = ConnectorRequestStatus.Succeeded, Result = result });
+        }
+        catch (RevitDocumentOpenException exception)
+        {
+            refresh();
+            request.Complete(new ConnectorCompletion
+            {
+                Status = ConnectorRequestStatus.Failed, ErrorType = exception.Code,
+                Message = exception.Message, RolledBack = false,
+                Result = new { activeDocument = GetCachedInfo().Document, evidence = exception.Evidence }
             });
         }
     }
@@ -192,7 +228,9 @@ internal sealed class RevitConnectorExecutor : IConnectorExecutor, IExternalEven
         }
         if (request.Mode == "read")
         {
-            var result = request.Operation == "conduit.ends"
+            var result = request.Operation == "conduit.open_ends"
+                ? RevitConduitService.FindOpenEnds(uiDocument, request)
+                : request.Operation == "conduit.ends"
                 ? RevitConduitService.Execute(uiDocument.Document, request)
                 : DynamicRevitCode.Execute(request.Code, application, null);
             request.Complete(new ConnectorCompletion
@@ -277,6 +315,24 @@ internal sealed class RevitConnectorExecutor : IConnectorExecutor, IExternalEven
         }
     }
 
+    private static void ExecuteLayeredPdf(UIApplication application, ConnectorRequest request)
+    {
+        var service = new RevitLayeredPdfService();
+        try
+        {
+            var result = service.Execute(application, request);
+            request.Complete(new ConnectorCompletion { Status = ConnectorRequestStatus.Succeeded,
+                Result = result, RolledBack = request.Operation == "layered_pdf.export",
+                Warnings = service.Warnings.ToList() });
+        }
+        catch (Exception exception)
+        {
+            request.Complete(new ConnectorCompletion { Status = ConnectorRequestStatus.Failed,
+                Message = exception.Message, ErrorType = "layered_pdf_failed",
+                RolledBack = service.ModelRestored, Warnings = service.Warnings.ToList() });
+        }
+    }
+
     private static void ExecuteViewCapture(UIApplication application, ConnectorRequest request)
     {
         if (request.Mode != "read")
@@ -316,8 +372,11 @@ internal sealed class RevitConnectorExecutor : IConnectorExecutor, IExternalEven
             Document = document,
             Capabilities = new List<string>
             {
-                "document.info", "selection.read", "view.capture", "code.read", "code.write", "transaction.rollback", "task.coordination", "family.session", "conduit.ends", "conduit.connect"
-            }
+                "document.info", "selection.read", "view.capture", "code.read", "code.write",
+                "transaction.rollback", "task.coordination", "family.session", "conduit.ends",
+                "conduit.connect", "conduit.open_ends", "document.open", "project.create",
+                "project.open", "layered_pdf.catalog"
+            }.Concat(RevitLayeredPdfService.ComposerAvailable ? new[] { "layered_pdf.export" } : Array.Empty<string>()).ToList()
         };
 
     private static ConnectorInfo CloneInfo(ConnectorInfo source) => new ConnectorInfo

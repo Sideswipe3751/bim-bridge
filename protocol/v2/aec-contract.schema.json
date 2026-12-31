@@ -128,7 +128,31 @@
       "type": "string",
       "enum": ["read", "write"]
     },
+    "projectOperation": {
+      "properties": { "capabilityId": { "enum": ["revit.project.create", "revit.project.open", "revit.document.open"] } },
+      "required": ["capabilityId"]
+    },
+    "projectScope": {
+      "if": { "$ref": "#/$defs/projectOperation" },
+      "then": {
+        "properties": {
+          "intent": { "const": "write" },
+          "target": { "$ref": "#/$defs/projectTarget" }
+        }
+      },
+      "else": { "properties": { "target": { "$ref": "#/$defs/target" } } }
+    },
+    "projectTarget": {
+      "description": "Exact current Revit state. Explicit null means Home and must still match at dispatch.",
+      "$ref": "#/$defs/hostTarget",
+      "required": ["instanceId", "processId", "document"],
+      "properties": { "application": { "const": "revit" } }
+    },
     "target": {
+      "$ref": "#/$defs/hostTarget",
+      "properties": { "document": { "type": "object" } }
+    },
+    "hostTarget": {
       "type": "object",
       "additionalProperties": false,
       "required": ["application", "release", "apiVariant"],
@@ -140,7 +164,7 @@
         "instanceId": { "type": "string", "minLength": 1, "maxLength": 256 },
         "processId": { "type": "integer", "minimum": 1 },
         "document": {
-          "type": "object",
+          "type": ["object", "null"],
           "additionalProperties": false,
           "required": ["id", "title"],
           "properties": {
@@ -223,6 +247,7 @@
       }
     },
     "effectSummary": {
+      "$ref": "#/$defs/projectScope",
       "type": "object",
       "additionalProperties": false,
       "required": ["capabilityId", "providerId", "providerTrust", "intent", "risk", "dryRun", "target", "argumentKeys", "effectHash"],
@@ -233,7 +258,7 @@
         "intent": { "$ref": "#/$defs/intent" },
         "risk": { "type": "string", "enum": ["low", "medium", "high", "critical"] },
         "dryRun": { "type": "boolean" },
-        "target": { "$ref": "#/$defs/target" },
+        "target": { "$ref": "#/$defs/hostTarget" },
         "argumentKeys": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
         "effectHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
       }
@@ -242,6 +267,7 @@
       "type": "object",
       "additionalProperties": false,
       "allOf": [
+        { "$ref": "#/$defs/projectScope" },
         {
           "if": { "properties": { "intent": { "const": "write" } }, "required": ["intent"] },
           "then": {
@@ -268,7 +294,7 @@
             "expiresAtUtc": { "type": "string", "format": "date-time" }
           }
         },
-        "target": { "$ref": "#/$defs/target" },
+        "target": { "$ref": "#/$defs/hostTarget" },
         "capabilityId": { "type": "string", "minLength": 3, "maxLength": 256 },
         "arguments": { "type": "object" },
         "intent": { "$ref": "#/$defs/intent" },
@@ -323,6 +349,9 @@
     },
     "executionResult": {
       "type": "object",
+      "if": { "properties": { "selected": { "$ref": "#/$defs/projectOperation" } } },
+      "then": { "properties": { "hostEvidence": { "$ref": "#/$defs/projectTarget" } } },
+      "else": { "properties": { "hostEvidence": { "$ref": "#/$defs/target" } } },
       "additionalProperties": false,
       "required": ["kind", "contractVersion", "correlationId", "status", "selected", "hostEvidence", "transaction", "changes", "verification", "warnings", "errors", "timings", "audit"],
       "properties": {
@@ -339,7 +368,7 @@
             "providerId": { "type": "string", "minLength": 1 }
           }
         },
-        "hostEvidence": { "$ref": "#/$defs/target" },
+        "hostEvidence": { "$ref": "#/$defs/hostTarget" },
         "transaction": {
           "type": "object",
           "additionalProperties": false,

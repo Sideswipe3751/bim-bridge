@@ -55,3 +55,9 @@ adapters/workbuddy/skills/bim-bridge/mcp.generated.json
 *.rvt
 *.rfa
 *.sqlite
+
+# Local development dependencies and generated project state.
+/runtime/python/
+/.claude/
+/pdf-to-revit-web/
+/batches/

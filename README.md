@@ -20,6 +20,14 @@ verification, and correlated audit evidence.
 > BIM Bridge 2.0 is a development alpha. Use disposable drawings and models
 > for write testing, keep backups, and review the support matrix below.
 
+## Layered PDF export (development)
+
+The discoverable `bimbridge.layered_pdf.v1` provider exposes printable-sheet
+inspection and one-page PDF overlays with a switchable layer per viewport.
+See [the Layered PDF guide](docs/layered-pdf.md) for MCP arguments, build steps,
+scope and validation status. This requires the updated native connector and its
+adjacent composer; the published Host release is unchanged.
+
 ## One-sentence installation
 
 Copy the same sentence into Codex, Tencent WorkBuddy, or Kimi Code:
@@ -51,6 +59,21 @@ contributes both the WorkBuddy Skill and the verified stdio MCP declaration:
 
 Restart or reload WorkBuddy plugins and start a new task. This replaces the
 earlier manual Skill import and JSON-paste development flow.
+
+### Claude Code
+
+Claude Code uses the repository-root `.claude-plugin/marketplace.json`:
+
+```text
+/plugin marketplace add Sideswipe3751/bim-bridge
+/plugin install bim-bridge@bim-bridge
+```
+
+The plugin requires an existing healthy Host. Its read-only status check reports
+missing or changed files. Standalone installation is deferred.
+
+Restart Claude Code and Revit, then confirm `bim-bridge` in `/mcp`. See
+[the Claude Code adapter](adapters/claude-code/README.md).
 
 ### Kimi Code
 
@@ -103,10 +126,32 @@ provider) so the `bim-bridge` Skill is loaded. The adapter suite is
 - Includes a private, version-pinned Python runtime; end users do not need to
   install or configure Python.
 
+### Opening a Revit model (development)
+
+The `bimbridge.document.v1` provider exposes `open_document`, which opens and
+activates an existing `.rvt` file by absolute path in one exact Revit instance,
+including from the Home screen after a fresh start or a crash. Preview it with
+`dryRun: true`, then run it with a generous `timeoutSeconds` (large models and
+in-memory upgrades can take minutes). The connector attempts to cancel dialogs
+and reports the observed prompts. A central model requires explicit detachment.
+The tool never saves changes. Always verify the active document after opening.
+
+For current-version, non-workshared local projects, use `create_project` and
+`open_project`. Creation uses a template or a unit system and refuses overwrite.
+The connector requires an exact instance and a matching active document or
+explicit Home state. Project creation writes a file and cannot be rolled back
+as a model edit.
+
 ### Revit conduit connections (development)
 
 The `bimbridge.conduit.v1` provider in a matching development Host exposes
-`get_conduit_ends` and `connect_conduits`. Read the two conduits by element ID
+`find_open_conduit_ends`, `get_conduit_ends` and `connect_conduits`. Use
+`find_open_conduit_ends` to discover candidates without a user selection: it
+lists straight conduits visible in the active view (or `viewId`) that have an
+unconnected end, optionally only inside a plan region (`minX`, `minY`, `maxX`,
+`maxY` in feet), with each end's coordinates, outward direction and connection
+state, plus text notes matching `labelContains`. It is read-only and capped by
+`limit` (default 200, maximum 500). Then read the two conduits by element ID
 and specify the endpoint index (0 or 1) for each. Calls require the Revit
 `instanceId` and active `documentTitle`. Use the provider write tool with
 `dryRun: true` to preview the request before executing it.
@@ -139,6 +184,10 @@ representative set of read/write operations pass inside that product.
 - `plugins/bim-bridge`: lightweight Codex Skill and approved Host bootstrap.
 - `adapters/workbuddy`: experimental Tencent WorkBuddy Marketplace Plugin,
   Skill, and MCP adapter over the same installed neutral Host.
+- `adapters/claude-code`: experimental Claude Code marketplace Plugin, Skill,
+  and verified stdio launcher for an existing Host.
+- [Google Antigravity](docs/google-antigravity-adapter.md) supports installed
+  Host and explicit checkout modes.
 - `adapters/kimi`: experimental Kimi Code Plugin, Skill, and MCP adapter over
   that same Host.
 - `adapters/deepseek-harness`: experimental DeepSeek Harness Skill, cordis MCP
@@ -165,11 +214,11 @@ request with a per-process bearer token. See [the architecture notes](docs/archi
 Prerequisites:
 
 - Windows x64
-- Codex, Tencent WorkBuddy, Kimi Code, or DeepSeek Harness for the matching
+- Codex, WorkBuddy, Kimi Code, Claude Code, Google Antigravity or DeepSeek Harness for the matching
   agent adapter
 - AutoCAD 2024–2027 and/or one of the certified Revit releases listed above
 
-BIM Bridge 2.0.0-alpha.4 is available as a signed preview Host release. The
+BIM Bridge 2.0.0-alpha.4 Host downloads are paused. The
 lightweight agent plugin remains separate from the native Host. For Codex:
 
 ```powershell
@@ -260,6 +309,7 @@ dotnet run --project tests\BimBridge.Host.Tests -c Release -f net10.0
 & .\tests\architecture\Test-AutoCADVersionArchitecture.ps1
 & .\tests\adapters\workbuddy\Test-WorkBuddyAdapter.ps1
 & .\tests\adapters\kimi\Test-KimiAdapter.ps1
+& .\tests\adapters\claude-code\Test-ClaudeCodeAdapter.ps1
 & .\tests\adapters\deepseek-harness\Test-DeepSeekHarnessAdapter.ps1
 ```
 
@@ -274,10 +324,8 @@ The Autodesk 2024 manual acceptance sequence is documented in
 
 ## Release status
 
-The current repository state is a published alpha preview. The immutable Windows
-x64 Host archive, SHA-256, and detached release-manifest signature are available
-from the GitHub prerelease. Stable promotion remains gated on independent
-cross-machine installation and upgrade evidence.
+Host downloads are paused. Source, tags and the lightweight Skill are available.
+New capabilities need compatible connectors and remain in development.
 
 ## Contributing and security
 

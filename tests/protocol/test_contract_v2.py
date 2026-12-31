@@ -33,14 +33,21 @@ def require(condition: bool, code: str, message: str) -> None:
         raise ContractError(code, message)
 
 
-def validate_target(target: Any, exact: bool) -> None:
+PROJECT_CAPABILITIES = {"revit.project.create", "revit.project.open", "revit.document.open"}
+
+
+def validate_target(target: Any, exact: bool, project: bool = False) -> None:
     require(isinstance(target, dict), "target", "target must be an object")
     require(target.get("application") in APPLICATIONS, "target_application", "unsupported application")
     require(bool(re.fullmatch(r"[0-9]{4}", str(target.get("release", "")))), "target_release", "invalid release")
     require(bool(target.get("apiVariant")), "target_api_variant", "apiVariant is required")
+    if project:
+        require(target["application"] == "revit", "target_application", "Revit project target required")
     if exact:
+        home = project and "document" in target and target["document"] is None
         require(
-            bool(target.get("instanceId")) and isinstance(target.get("processId"), int) and bool(target.get("document")),
+            bool(target.get("instanceId")) and isinstance(target.get("processId"), int)
+            and (home or bool(target.get("document"))),
             "exact_write_target",
             "writes require exact instance, process, and document identity",
         )
@@ -61,10 +68,11 @@ def validate_request(value: Any) -> None:
     )
     intent = value.get("intent")
     require(intent in {"read", "write"}, "intent", "intent must be read or write")
-    validate_target(value.get("target"), exact=intent == "write")
     capability_id = value.get("capabilityId")
+    project = isinstance(capability_id, str) and capability_id in PROJECT_CAPABILITIES
+    validate_target(value.get("target"), exact=intent == "write", project=project)
     require(isinstance(capability_id, str) and capability_id.startswith(value["target"]["application"] + "."), "capability_target", "capability does not match target application")
-    if capability_id.endswith(".write"):
+    if project or capability_id.endswith(".write"):
         require(intent == "write", "capability_intent", "write capability requires write intent")
     if capability_id.endswith(".read"):
         require(intent == "read", "capability_intent", "read capability requires read intent")
@@ -79,7 +87,8 @@ def validate_result(value: Any) -> None:
     require(value.get("kind") == "execution_result", "kind", "unexpected result kind")
     require(value.get("contractVersion") == 2, "contract_version", "contractVersion must be 2")
     require(value.get("status") in RESULT_STATUSES, "result_status", "invalid normalized status")
-    validate_target(value.get("hostEvidence"), exact=True)
+    validate_target(value.get("hostEvidence"), exact=True,
+                    project=value["selected"]["capabilityId"] in PROJECT_CAPABILITIES)
     transaction = value.get("transaction")
     require(isinstance(transaction, dict) and isinstance(transaction.get("rolledBack"), bool), "transaction", "transaction evidence is incomplete")
     if transaction.get("status") == "rolled_back":
@@ -125,6 +134,19 @@ class ContractV2Tests(unittest.TestCase):
     def test_golden_request_and_result(self) -> None:
         validate_request(self.read_request)
         validate_result(self.write_result)
+
+    def test_project_operations_explicitly_target_home(self) -> None:
+        for capability in PROJECT_CAPABILITIES:
+            request = copy.deepcopy(self.read_request)
+            request.update(intent="write", capabilityId=capability, arguments={"path": "C:/test/project.rvt"})
+            request["target"]["document"] = None
+            validate_request(request)
+            for change in ({"intent": "read"}, {"capabilityId": "revit.code.write"}):
+                with self.assertRaises(ContractError):
+                    validate_request({**request, **change})
+            for key in ("document", "processId", "instanceId"):
+                with self.assertRaises(ContractError):
+                    validate_request({**request, "target": {k: v for k, v in request["target"].items() if k != key}})
 
     def test_negative_request_fixtures(self) -> None:
         for fixture in self.negative_requests:

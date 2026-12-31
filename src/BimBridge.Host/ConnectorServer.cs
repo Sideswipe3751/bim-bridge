@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -249,6 +250,36 @@ public sealed class ConnectorServer : IDisposable
             description = string.IsNullOrWhiteSpace(description) ? "Capture Revit view" : description;
             code = "";
         }
+        else if (operation == "layered_pdf.catalog" || operation == "layered_pdf.export")
+        {
+            var exporting = operation == "layered_pdf.export";
+            if (mode != (exporting ? "write" : "read") || payload.Target?.Document == null ||
+                string.IsNullOrWhiteSpace(payload.Target.Document.Id))
+            {
+                WriteJson(context, 400, new { error = "invalid_layered_pdf_request", message = "Layered PDF requires an exact document target and the correct access mode" });
+                return;
+            }
+            if (!_executor.GetCachedInfo().Capabilities.Contains(operation))
+            {
+                WriteJson(context, 409, new { error = "unsupported_capability" });
+                return;
+            }
+            if (exporting)
+            {
+                try
+                {
+                    if (payload.LayeredPdf == null) throw new ArgumentException("layeredPdf options are required");
+                    payload.LayeredPdf.Validate();
+                }
+                catch (ArgumentException exception)
+                {
+                    WriteJson(context, 400, new { error = "invalid_layered_pdf_options", message = exception.Message });
+                    return;
+                }
+            }
+            description = exporting ? "Export one-page layered PDF" : "List Layered PDF sheets and export setups";
+            code = "";
+        }
         else if (operation == "conduit.ends" || operation == "conduit.connect")
         {
             bool connecting = operation == "conduit.connect";
@@ -271,6 +302,49 @@ public sealed class ConnectorServer : IDisposable
             description = connecting ? "Connect two conduits" : "Read conduit endpoints";
             code = "";
         }
+        else if (operation == "conduit.open_ends")
+        {
+            var options = payload.Conduit;
+            if (mode != "read" || options == null || !IsValidOpenEndsQuery(options) ||
+                string.IsNullOrWhiteSpace(payload.Target?.Document?.Id))
+            {
+                WriteJson(context, 400, new { error = "invalid_conduit_request", message = "Expected read mode, an exact document, no conduit pair, an optional positive viewId, a complete finite region with min < max, a label of at most 100 characters and a limit of 1-500" });
+                return;
+            }
+            if (!_executor.GetCachedInfo().Capabilities.Contains(operation))
+            {
+                WriteJson(context, 409, new { error = "unsupported_capability" });
+                return;
+            }
+            description = "Find open conduit ends";
+            code = "";
+        }
+        else if (operation == "document.open")
+        {
+            // The client snapshots the current document, including an explicit null at Home.
+            var target = payload.Target;
+            if (mode != "write" || payload.DocumentOpen == null || target == null || !target.DocumentSpecified ||
+                !string.IsNullOrEmpty(code) ||
+                string.IsNullOrWhiteSpace(target.InstanceId) || target.ProcessId <= 0 ||
+                !IsValidDocumentPath(payload.DocumentOpen.Path))
+            {
+                WriteJson(context, 400, new { error = "invalid_document_open", message = "document.open requires write mode, an exact instance and process target, and an absolute path to a .rvt file of at most 1024 characters" });
+                return;
+            }
+            if (!_executor.GetCachedInfo().Capabilities.Contains(operation))
+            {
+                WriteJson(context, 409, new { error = "unsupported_capability" });
+                return;
+            }
+            var mismatch = ConnectorTargetGuard.Validate(target, _executor.GetCachedInfo(), operation);
+            if (mismatch != null)
+            {
+                WriteJson(context, 409, new { error = mismatch });
+                return;
+            }
+            description = "Open Revit document";
+            code = "";
+        }
         else if (operation == "selection.read")
         {
             if (mode != "read")
@@ -279,6 +353,30 @@ public sealed class ConnectorServer : IDisposable
                 return;
             }
             description = "Read current selection under task ownership";
+            code = "";
+        }
+        else if (ConnectorProjectOptions.IsProjectOperation(operation))
+        {
+            if (mode != "write" || !string.IsNullOrEmpty(code) || payload.Project == null ||
+                !payload.Project.IsValid(operation) || payload.Target == null || !payload.Target.DocumentSpecified)
+            {
+                WriteJson(context, 400, new { error = "invalid_project_request",
+                    message = "Project operations require write mode, project options and an exact target including document (null at Home)" });
+                return;
+            }
+            var current = _executor.GetCachedInfo();
+            if (!current.Capabilities.Contains(operation))
+            {
+                WriteJson(context, 409, new { error = "unsupported_capability" });
+                return;
+            }
+            var mismatch = ConnectorTargetGuard.Validate(payload.Target, current, operation);
+            if (mismatch != null)
+            {
+                WriteJson(context, 409, new { error = mismatch });
+                return;
+            }
+            description = operation == "project.create" ? "Create and activate Revit project" : "Open and activate Revit project";
             code = "";
         }
         else if (operation == "family.session")
@@ -319,7 +417,10 @@ public sealed class ConnectorServer : IDisposable
             payload.ViewCapture,
             payload.FamilySession,
             payload.TaskId,
-            payload.Conduit);
+            payload.Conduit,
+            payload.LayeredPdf,
+            payload.Project,
+            payload.DocumentOpen);
         if (!TryQueue(request, out var error, payload.TaskId, payload.TaskToken))
         {
             request.Dispose();
@@ -441,6 +542,27 @@ public sealed class ConnectorServer : IDisposable
         return diff == 0;
     }
 
+    private static bool IsValidOpenEndsQuery(ConnectorConduitOptions options)
+    {
+        const double CoordinateLimit = 1e7; // feet
+        bool Finite(double value) => !double.IsNaN(value) && !double.IsInfinity(value) &&
+            value >= -CoordinateLimit && value <= CoordinateLimit;
+        if (options.FirstId != 0 || options.SecondId != 0 || options.FirstEnd.HasValue || options.SecondEnd.HasValue)
+            return false;
+        if (options.ViewId.HasValue && options.ViewId.Value <= 0) return false;
+        if (options.LabelContains != null &&
+            (string.IsNullOrWhiteSpace(options.LabelContains) || options.LabelContains.Length > 100))
+            return false;
+        if (options.Limit.HasValue && (options.Limit.Value < 1 || options.Limit.Value > 500)) return false;
+        var region = new[] { options.MinX, options.MinY, options.MaxX, options.MaxY };
+        int present = region.Count(value => value.HasValue);
+        if (present == 0) return true;
+        if (present != region.Length || region.Any(value => !Finite(value!.Value))) return false;
+        return options.MinX!.Value < options.MaxX!.Value && options.MinY!.Value < options.MaxY!.Value;
+    }
+
+    private static bool IsValidDocumentPath(string? path) => ConnectorDocumentPaths.IsValid(path);
+
     private T? ReadJson<T>(HttpListenerRequest request)
     {
         if (request.ContentLength64 > _options.MaxBodyBytes) throw new RequestBodyTooLargeException();
@@ -510,7 +632,10 @@ public sealed class ConnectorServer : IDisposable
         public string? Operation { get; set; }
         public ConnectorViewCaptureOptions? ViewCapture { get; set; }
         public ConnectorConduitOptions? Conduit { get; set; }
+        public ConnectorLayeredPdfOptions? LayeredPdf { get; set; }
+        public ConnectorDocumentOpenOptions? DocumentOpen { get; set; }
         public ConnectorFamilySessionOptions? FamilySession { get; set; }
+        public ConnectorProjectOptions? Project { get; set; }
         public int? TimeoutSeconds { get; set; }
         public ConnectorExecutionTarget? Target { get; set; }
         public TaskControlPayload? TaskControl { get; set; }

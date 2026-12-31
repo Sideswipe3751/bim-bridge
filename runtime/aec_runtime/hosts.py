@@ -152,27 +152,32 @@ def select_instance(
 
 
 def select_exact_target(
-    target: dict[str, Any], directory: Path | None = None
+    target: dict[str, Any], directory: Path | None = None, *, allow_home: bool = False
 ) -> dict[str, Any]:
     """Resolve every execution identity field before dispatching a v2 request."""
     if not isinstance(target, dict):
         raise RuntimeError("Execution target must be an object")
     instances, warnings = load_instances(directory)
     document = target.get("document")
-    if not isinstance(document, dict):
+    home = allow_home and target.get("application") == "revit" and "document" in target and document is None
+    if not home and not isinstance(document, dict):
         raise RuntimeError("Execution target must include an exact document")
     matches = []
     for instance in instances:
         actual_document = instance.get("document")
-        if not isinstance(actual_document, dict):
+        if home:
+            if "document" not in instance or actual_document is not None:
+                continue
+        elif not isinstance(actual_document, dict) or (
+            actual_document.get("id") != document.get("id")
+            or actual_document.get("title") != document.get("title")
+        ):
             continue
         if (
             instance.get("application") == target.get("application")
             and instance.get("applicationVersion") == target.get("release")
             and instance.get("instanceId") == target.get("instanceId")
             and instance.get("processId") == target.get("processId")
-            and actual_document.get("id") == document.get("id")
-            and actual_document.get("title") == document.get("title")
         ):
             matches.append(instance)
     if len(matches) == 1:
@@ -281,7 +286,10 @@ def execute_connector_operation(
         "description": "Capture a focused Revit view" if operation == "view.capture" else operation,
         "viewCapture": arguments if operation == "view.capture" else None,
         "familySession": arguments if operation == "family.session" else None,
-        "conduit": arguments if operation in {"conduit.ends", "conduit.connect"} else None,
+        "layeredPdf": arguments if operation == "layered_pdf.export" else None,
+        "project": arguments if operation in {"project.create", "project.open"} else None,
+        "conduit": arguments if operation in {"conduit.ends", "conduit.connect", "conduit.open_ends"} else None,
+        "documentOpen": arguments if operation == "document.open" else None,
         "timeoutSeconds": timeout_seconds,
         "target": {
             "application": instance["application"],

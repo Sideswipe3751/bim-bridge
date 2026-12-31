@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "bim-bridge": {
+      "command": "powershell.exe",
+      "args": [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-File",
+        "<ABSOLUTE_PATH_TO_REPO>\\adapters\\google-antigravity\\skills\\bim-bridge\\scripts\\Start-BimBridgeAntigravityMcp.ps1"
+      ]
+    }
+  }
+}

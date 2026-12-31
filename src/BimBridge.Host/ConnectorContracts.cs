@@ -48,13 +48,23 @@ public sealed class ConnectorExecutionTarget
     public string ApiVariant { get; set; } = "";
     public string InstanceId { get; set; } = "";
     public int ProcessId { get; set; }
-    public DocumentDescriptor? Document { get; set; }
+    private DocumentDescriptor? _document;
+    internal bool DocumentSpecified { get; private set; }
+    public DocumentDescriptor? Document
+    {
+        get => _document;
+        set { _document = value; DocumentSpecified = true; }
+    }
 }
 
 public static class ConnectorTargetGuard
 {
-    public static string? Validate(ConnectorExecutionTarget? expected, ConnectorInfo actual, bool requireDocument = true)
+    public static string? Validate(ConnectorExecutionTarget? expected, ConnectorInfo actual, string operation = "code", bool requireDocument = true)
     {
+        var lifecycle = ConnectorProjectOptions.IsProjectOperation(operation) || operation == "document.open";
+        if (lifecycle && (expected == null || !expected.DocumentSpecified ||
+            string.IsNullOrWhiteSpace(expected.ApiVariant) || actual.Application != "revit"))
+            return "exact_target_required";
         if (expected == null) return null;
         if (!string.Equals(expected.Application, actual.Application, StringComparison.OrdinalIgnoreCase))
             return "application_changed";
@@ -67,7 +77,10 @@ public static class ConnectorTargetGuard
             return "instance_changed";
         if (expected.ProcessId != actual.ProcessId)
             return "process_changed";
-        if (!requireDocument) return null;
+        if (!requireDocument && !lifecycle) return null;
+        // Home is an explicit precondition. It never authorizes an arbitrary active document.
+        if (lifecycle && expected.Document == null)
+            return actual.Document == null ? null : "document_changed";
         if (expected.Document == null || actual.Document == null)
             return "document_missing";
         if (!string.Equals(expected.Document.Id, actual.Document.Id, StringComparison.OrdinalIgnoreCase))
@@ -108,6 +121,51 @@ public sealed class ConnectorConduitOptions
     public long SecondId { get; set; }
     public int? FirstEnd { get; set; }
     public int? SecondEnd { get; set; }
+
+    // conduit.open_ends query options (all optional; FirstId/SecondId must stay unset).
+    public long? ViewId { get; set; }
+    public string? LabelContains { get; set; }
+    public double? MinX { get; set; }
+    public double? MinY { get; set; }
+    public double? MaxX { get; set; }
+    public double? MaxY { get; set; }
+    public int? Limit { get; set; }
+}
+
+public sealed class ConnectorDocumentOpenOptions
+{
+    // Absolute path to an existing local or UNC Revit project file (.rvt).
+    public string Path { get; set; } = "";
+    // Required to open a workshared central model; opens it detached with worksets preserved.
+    public bool DetachFromCentral { get; set; }
+}
+
+public static class ConnectorDocumentPaths
+{
+    public const int MaxLength = 1024;
+    private static readonly System.Text.RegularExpressions.Regex Device = new System.Text.RegularExpressions.Regex(
+        @"\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|\z)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    // Shape-only check shared by the connector server and the product host:
+    // an absolute drive or UNC path to a .rvt file, with no traversal segment,
+    // wildcard, device or long-path prefix. Existence is checked at execution.
+    public static bool IsValid(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path!.Length > MaxLength || path.Trim() != path) return false;
+        if (path.IndexOfAny(System.IO.Path.GetInvalidPathChars()) >= 0 || path.IndexOfAny(new[] { '*', '?' }) >= 0) return false;
+        bool drive = path.Length > 3 && path[0] <= 127 && char.IsLetter(path[0]) && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+        bool unc = path.Length > 4 && path.StartsWith(@"\\", StringComparison.Ordinal) && path[2] != '.';
+        if (!drive && !unc) return false;
+        if (path.IndexOf(':', 2) >= 0) return false; // alternate data streams
+        var parts = path.Substring(drive ? 3 : 2).Split('\\', '/');
+        if (unc && parts.Length < 3) return false;
+        foreach (var part in parts)
+            if (part.Length == 0 || part.EndsWith(".", StringComparison.Ordinal) ||
+                part.EndsWith(" ", StringComparison.Ordinal) || Device.IsMatch(part)) return false;
+        return path.EndsWith(".rvt", StringComparison.OrdinalIgnoreCase) &&
+            !string.IsNullOrWhiteSpace(parts[parts.Length - 1].Substring(0, parts[parts.Length - 1].Length - 4));
+    }
 }
 
 public sealed class ConnectorViewCaptureOptions
@@ -119,6 +177,26 @@ public sealed class ConnectorViewCaptureOptions
     public int PixelSize { get; set; } = 1600;
     public int Dpi { get; set; } = 150;
     public string FitDirection { get; set; } = "horizontal";
+}
+
+public sealed class ConnectorProjectOptions
+{
+    public string Path { get; set; } = "";
+    public string? TemplatePath { get; set; }
+    public string? UnitSystem { get; set; }
+
+    public static bool IsProjectOperation(string operation) =>
+        operation == "project.create" || operation == "project.open";
+
+    public bool IsValid(string operation)
+    {
+        if (string.IsNullOrWhiteSpace(Path) || Path.Length > 2048) return false;
+        if (operation == "project.open") return TemplatePath == null && UnitSystem == null;
+        if (operation != "project.create") return false;
+        if (TemplatePath != null)
+            return UnitSystem == null && !string.IsNullOrWhiteSpace(TemplatePath) && TemplatePath.Length <= 2048;
+        return UnitSystem == null || UnitSystem == "metric" || UnitSystem == "imperial";
+    }
 }
 
 public sealed class ConnectorFamilySessionOptions
@@ -205,7 +283,10 @@ public sealed class ConnectorRequest : IDisposable
         ConnectorViewCaptureOptions? viewCapture = null,
         ConnectorFamilySessionOptions? familySession = null,
         string? taskId = null,
-        ConnectorConduitOptions? conduit = null)
+        ConnectorConduitOptions? conduit = null,
+        ConnectorLayeredPdfOptions? layeredPdf = null,
+        ConnectorProjectOptions? project = null,
+        ConnectorDocumentOpenOptions? documentOpen = null)
     {
         RequestId = Guid.NewGuid().ToString("N");
         Kind = kind;
@@ -219,6 +300,9 @@ public sealed class ConnectorRequest : IDisposable
         FamilySession = familySession;
         TaskId = taskId;
         Conduit = conduit;
+        LayeredPdf = layeredPdf;
+        Project = project;
+        DocumentOpen = documentOpen;
         CreatedAtUtc = DateTime.UtcNow;
         DeadlineUtc = CreatedAtUtc.AddSeconds(timeoutSeconds);
     }
@@ -233,6 +317,9 @@ public sealed class ConnectorRequest : IDisposable
     public string Operation { get; }
     public ConnectorViewCaptureOptions? ViewCapture { get; }
     public ConnectorConduitOptions? Conduit { get; }
+    public ConnectorLayeredPdfOptions? LayeredPdf { get; }
+    public ConnectorProjectOptions? Project { get; }
+    public ConnectorDocumentOpenOptions? DocumentOpen { get; }
     public ConnectorFamilySessionOptions? FamilySession { get; }
     public string? TaskId { get; }
     public DateTime CreatedAtUtc { get; }
